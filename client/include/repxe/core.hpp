@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <string_view>
+#include <functional>
 
 namespace repxe {
 using Json = nlohmann::json;
@@ -34,6 +35,10 @@ Json completion_state_after_reload(Json persisted,const Json& verified);
 Json driver_install_result(int exit_code);
 Json driver_attempt_result(int exit_code);
 Json driver_pass_summary(const Json& results);
+bool skip_firmware_updates(const Json& policy);
+std::string firmware_update_reason(std::string_view inf);
+Json inspect_firmware_package(const std::string& inf,const std::function<std::string(const std::string&)>& read);
+Json firmware_skip_result(const std::string& inf,const std::string& reason);
 std::string driver_finish_action(const Json& state, const std::string& boot);
 std::string completion_seal_action(const std::string& image_state);
 bool driver_finish_available(const Json& state);

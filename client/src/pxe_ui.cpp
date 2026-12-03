@@ -88,7 +88,7 @@ LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){
                     Json config={{"schemaVersion",1},{"image",utf8((session/L"pending.wim").wstring())},{"sha256",selected.at("profile").at("image_sha256")},{"imageIndex",selected.at("profile").at("image_index")},{"targetIdentity",target},{"scratchDirectory",utf8(session.wstring())},{"jobDirectory",utf8(session.wstring())},{"recoveryMiB",selected.at("profile").at("recovery_mib")},{"targetPolicy",policy},{"bootEx",selected.at("profile").at("boot_ex")}};
                     if(selected.contains("answerFiles"))config["answerFiles"]=selected.at("answerFiles");
                     if(selected.contains("finishOptions"))config["finishOptions"]=selected.at("finishOptions");
-                    config["driverConsole"]=true;config["verifyImage"]=selected.value("verifyImage",true);
+                    config["driverConsole"]=true;config["verifyImage"]=selected.value("verifyImage",true);config["skipFirmwareUpdates"]=selected.value("skipFirmwareUpdates",true);
                     config["offlineDriverMode"]="all-reviewed";
                     auto path=session/L"review.json";write_json(path,config);auto plan=pxe_preflight(config,path,meta);u->post("review",{{"selection",selected},{"config",config},{"metadata",meta},{"path",utf8(path.wstring())},{"plan",plan}});});return 0;
             }

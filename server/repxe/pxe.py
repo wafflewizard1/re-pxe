@@ -374,6 +374,8 @@ boot
                 step=json.loads(routine['spec'])['steps'][routine['step']]
                 if step.get('finish_options') is not None and client_version<(0,13,0):raise HTTPException(409,'Routine Finish options require WinPE 0.13.0 or newer')
                 if not step.get('verify_image',True) and client_version<(0,12,16):raise HTTPException(409,'Skipping Windows image verification requires WinPE 0.12.16 or newer')
+                if step.get('skip_firmware_updates',True) and client_version<(0,14,4):raise HTTPException(409,'Skipping firmware updates requires WinPE 0.14.4 or newer')
+                policy['skipFirmwareUpdates']=step.get('skip_firmware_updates',True)
                 manual=step['target_policy']=='manual' or step['target_policy']=='auto-unless-multiple' and not target
                 policy.update(automaticDiskSelection=not manual,startDelaySeconds=5 if step['target_policy'] in ('first-disk','manual','auto-unless-multiple') else 0,targetIdentity=target,targetDiskPolicy='format-selected-disk',manualDiskSelection=manual,verifyImage=step.get('verify_image',True))
                 if step.get('finish_options') is not None:policy['finishOptions']=step['finish_options']
@@ -415,6 +417,7 @@ boot
             image,drivers=profile_artifacts(db,profile)
         selected={'verifyImage':policy.get('verifyImage',True),'profile':profile,'target_identity':spec.target_identity,'target_policy':policy.get('targetDiskPolicy','blank-raw'),'image':image,
                   'driverManifest':driver_manifest(profile['driver_id'],'deploy') if profile['driver_id'] else None}
+        if 'skipFirmwareUpdates' in policy:selected['skipFirmwareUpdates']=policy['skipFirmwareUpdates']
         if 'finishOptions' in policy:selected['finishOptions']=policy['finishOptions']
         with store().db() as db:
             client_management.active_session(db,row['id'])

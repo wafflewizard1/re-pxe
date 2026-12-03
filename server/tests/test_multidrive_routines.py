@@ -16,7 +16,7 @@ def prepare(lab, mode='manual', method='zero', disks=None, verify_image=True, fa
     path=root/'boot/pxe/current.json';media=json.loads(path.read_text());media['version']='0.12.11' if verify_image else '0.12.16';path.write_text(json.dumps(media))
     spec={'name':'All drives','steps':[{'id':'boot','kind':'boot'},
         {'id':'erase','kind':'erase','method':method,'target_policy':'all-internal'},
-        {'id':'windows','kind':'windows','profile_id':p['id'],'target_policy':mode,'verify_image':verify_image}, {'id':'finish','kind':'finish'}]}
+        {'id':'windows','kind':'windows','profile_id':p['id'],'target_policy':mode,'verify_image':verify_image,'skip_firmware_updates':False}, {'id':'finish','kind':'finish'}]}
     if failure_halt:
         spec.update(graph=True,connections=[{'source':'boot','target':'erase'},
             {'source':'erase','target':'windows'},{'source':'erase','target':'finish','outcome':'failure'},

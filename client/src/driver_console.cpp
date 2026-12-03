@@ -15,7 +15,7 @@ namespace repxe {
 namespace {
 constexpr UINT update=WM_APP+81;
 constexpr UINT_PTR countdown=17;
-enum{Transcript=501,Command,Run,Install,Upload,Export,Scan,Restart,Finish,Logs,Cancel,Status,Local,Shell,Retry};
+enum{Transcript=501,Command,Run,Install,Upload,Export,Scan,Restart,Finish,Logs,Cancel,Status,Local,Shell,Retry,Firmware};
 struct Notice{std::string kind;Json value;};
 struct Console{
     HWND window{};HFONT font{},mono{};std::map<int,HWND> controls;std::thread worker,heartbeat;
@@ -28,7 +28,11 @@ struct Console{
         const bool sealed=state.value("stage",std::string())=="complete";
         if(sealed)for(int id:{Install,Upload,Export,Scan,Local,Retry})EnableWindow(controls.at(id),FALSE);
         set(Finish,sealed?L"Retry Finish":L"Finish setup");set(Restart,sealed?L"Shut down":L"Restart");
-        EnableWindow(controls.at(Finish),!busy&&driver_finish_available(state));}}
+        EnableWindow(controls.at(Finish),!busy&&driver_finish_available(state));}firmware_option();}
+    void firmware_option(){
+        SendMessageW(controls.at(Firmware),BM_SETCHECK,state.is_null()||skip_firmware_updates(state)?BST_CHECKED:BST_UNCHECKED,0);
+        EnableWindow(controls.at(Firmware),!busy&&initialized&&state.value("stage",std::string())!="complete");
+    }
     void start(const std::string& action,const std::filesystem::path& path={}){if(busy)return;KillTimer(window,countdown);counting=false;if(worker.joinable())worker.join();busy=true;enable();set(Status,L"Working: "+wide(action));worker=std::thread([this,action,path]{try{auto result=driver_session_action(action,path,[this](const std::string& line){post("line",line);});if(action=="catalog")post("catalog",result);else if(action=="upload"||action=="export-upload"||action=="retry-upload")post("uploaded",result);else post("state",result);}catch(const std::exception& e){post("error",{{"message",e.what()}});}try{post("snapshot",driver_session_snapshot());}catch(const std::exception& e){post("error",{{"message",e.what()}});}post("idle",Json::object());});}
 };
 HWND control(Console& ui,const wchar_t* type,const wchar_t* text,DWORD style,int x,int y,int width,int height,int id){auto h=CreateWindowExW((style&WS_BORDER)?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,x,y,width,height,ui.window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);if(!h)throw std::runtime_error("Create driver console control");SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(ui.font),TRUE);ui.controls[id]=h;return h;}
@@ -65,10 +69,14 @@ LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){
             control(*ui,L"EDIT",L"",WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,24,449,798,32,Command);control(*ui,L"BUTTON",L"Run",WS_TABSTOP|BS_DEFPUSHBUTTON,838,447,110,36,Run);
             control(*ui,L"BUTTON",L"Install server drivers",WS_TABSTOP,24,502,296,38,Install);control(*ui,L"BUTTON",L"Upload existing ZIP",WS_TABSTOP,336,502,296,38,Upload);control(*ui,L"BUTTON",L"Collect + upload",WS_TABSTOP,648,502,300,38,Export);
             control(*ui,L"BUTTON",L"Check devices",WS_TABSTOP,24,553,216,38,Scan);control(*ui,L"BUTTON",L"Restart",WS_TABSTOP,252,553,216,38,Restart);control(*ui,L"BUTTON",L"Finish setup",WS_TABSTOP,480,553,216,38,Finish);control(*ui,L"BUTTON",L"Open logs",WS_TABSTOP,708,553,240,38,Logs);
-            control(*ui,L"BUTTON",L"Cancel automatic install",WS_TABSTOP,24,607,320,36,Cancel);ShowWindow(ui->controls.at(Cancel),SW_HIDE);control(*ui,L"BUTTON",L"Install local driver",WS_TABSTOP,360,607,260,36,Local);control(*ui,L"BUTTON",L"Command prompt",WS_TABSTOP,636,607,312,36,Shell);control(*ui,L"BUTTON",L"Retry upload",WS_TABSTOP,24,410,216,30,Retry);ui->enable();return 0;
+            control(*ui,L"BUTTON",L"Cancel automatic install",WS_TABSTOP,24,607,320,36,Cancel);ShowWindow(ui->controls.at(Cancel),SW_HIDE);control(*ui,L"BUTTON",L"Install local driver",WS_TABSTOP,360,607,260,36,Local);control(*ui,L"BUTTON",L"Command prompt",WS_TABSTOP,636,607,312,36,Shell);control(*ui,L"BUTTON",L"Retry upload",WS_TABSTOP,24,410,216,30,Retry);control(*ui,L"BUTTON",L"Skip firmware updates (BIOS/UEFI, SSDs, docks and other devices)",WS_TABSTOP|BS_AUTOCHECKBOX,24,654,924,28,Firmware);ui->enable();return 0;
         }
         if(m==WM_CTLCOLOREDIT||m==WM_CTLCOLORSTATIC){auto control=reinterpret_cast<HWND>(l);if(control==ui->controls[Transcript]){auto dc=reinterpret_cast<HDC>(w);SetTextColor(dc,RGB(211,235,219));SetBkColor(dc,RGB(20,32,32));return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));}}
-        if(m==WM_COMMAND){auto id=LOWORD(w);if(id==Cancel&&ui->counting){KillTimer(h,countdown);ui->counting=false;ShowWindow(ui->controls.at(Cancel),SW_HIDE);ui->line("Automatic installation cancelled. Choose an option from the main menu.");ui->set(Status,L"Main menu");ui->enable();return 0;}if(id==Finish&&ui->counting&&!ui->busy&&ui->initialized){KillTimer(h,countdown);ui->counting=false;ShowWindow(ui->controls.at(Cancel),SW_HIDE);}if(ui->busy||ui->counting||!ui->initialized)return 0;
+        if(m==WM_COMMAND){auto id=LOWORD(w);
+            if(id==Firmware&&!ui->busy&&ui->initialized&&ui->state.value("stage",std::string())!="complete"){
+                const bool skip=SendMessageW(ui->controls.at(Firmware),BM_GETCHECK,0,0)==BST_CHECKED;
+                ShowWindow(ui->controls.at(Cancel),SW_HIDE);ui->start(skip?"skip-firmware":"allow-firmware");return 0;
+            }if(id==Cancel&&ui->counting){KillTimer(h,countdown);ui->counting=false;ShowWindow(ui->controls.at(Cancel),SW_HIDE);ui->line("Automatic installation cancelled. Choose an option from the main menu.");ui->set(Status,L"Main menu");ui->enable();return 0;}if(id==Finish&&ui->counting&&!ui->busy&&ui->initialized){KillTimer(h,countdown);ui->counting=false;ShowWindow(ui->controls.at(Cancel),SW_HIDE);}if(ui->busy||ui->counting||!ui->initialized)return 0;
             const std::map<int,std::string> actions={{Install,"install"},{Upload,"upload"},{Export,"export-upload"},{Scan,"scan"},{Restart,"restart"},{Finish,"finish"},{Logs,"logs"},{Local,"local-inf"},{Shell,"shell"},{Retry,"retry-upload"}};
             if(actions.contains(id)){command(*ui,actions.at(id));return 0;}
             if(id==Run){std::array<wchar_t,32768> value{};GetWindowTextW(ui->controls.at(Command),value.data(),value.size());ui->set(Command,L"");auto text=utf8(value.data());ui->line("> "+text);command(*ui,text);return 0;}
@@ -91,7 +99,7 @@ int driver_console(){
     if(inventory().at("environment").value("winpe",false))throw std::runtime_error("Driver console requires installed Windows");
     OperationLock lock(L"Global\\repxeDriverConsole");if(!lock)return 0;
     Console ui;SetProcessDPIAware();auto instance=GetModuleHandleW(nullptr);WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=procedure;cls.lpszClassName=L"repxeDriverConsole";cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);if(!RegisterClassW(&cls)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)throw std::runtime_error("Register driver console");
-    auto h=CreateWindowExW(0,cls.lpszClassName,L"re-pxe - Driver console",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,30,15,996,704,nullptr,nullptr,instance,&ui);if(!h)throw std::runtime_error("Create driver console");
+    auto h=CreateWindowExW(0,cls.lpszClassName,L"re-pxe - Driver console",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,30,15,996,748,nullptr,nullptr,instance,&ui);if(!h)throw std::runtime_error("Create driver console");
     auto console=GetConsoleWindow();if(console)ShowWindow(console,SW_HIDE);ShowWindow(h,SW_SHOW);UpdateWindow(h);ui.line("re-pxe driver console.");ui.start("scan");
     ui.heartbeat=std::thread([&ui]{while(!ui.closing){try{driver_session_pulse();driver_remote_controls();}catch(...){}for(int i=0;i<30&&!ui.closing;++i)std::this_thread::sleep_for(std::chrono::milliseconds(100));}});
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(msg.message==WM_KEYDOWN&&msg.wParam==VK_RETURN&&GetFocus()==ui.controls.at(Command)){PostMessageW(h,WM_COMMAND,Run,0);continue;}if(!IsDialogMessageW(h,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}

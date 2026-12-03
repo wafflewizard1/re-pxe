@@ -74,6 +74,7 @@ class Step(workflows.EraseOptions):
     kind: Literal['boot', 'inventory', 'erase', 'windows', 'checkpoint', 'ipxe', 'finish']
     profile_id: str | None = Field(default=None, pattern=UUID_PATTERN)
     verify_image: bool = Field(default=True, strict=True)
+    skip_firmware_updates: bool = Field(default=True, strict=True)
     finish_options: FinishOptions | None = None
     start_delay_seconds: int = Field(default=5, strict=True, ge=0, le=300)
     allow_usb: bool = Field(default=False, strict=True)

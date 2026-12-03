@@ -783,6 +783,15 @@ test('routine Windows image verification defaults on and persists explicit skip'
  f.call("routineDraft.steps[1].verify_image=false;renderRoutineStep()");const html=f.element('routine-step-settings').innerHTML;assert.match(html,/data-routine-field="verify_image">/);assert.match(html,/0\.12\.16/);
 });
 
+test('routine firmware updates default to skipped and permit an explicit override',()=>{
+ const f=fixture();assert.equal(f.call("newRoutineStep('windows').skip_firmware_updates"),true);
+ f.call("routineDraft={name:'Install',steps:[{id:'windows',kind:'windows',method:'purge',target_policy:'manual'}],connections:[]};routineSelectedStep='windows';renderRoutineStep()");
+ assert.match(f.element('routine-step-settings').innerHTML,/data-routine-field="skip_firmware_updates" checked/);
+ f.call("routineDraft.steps[0].skip_firmware_updates=false;renderRoutineStep()");
+ const html=f.element('routine-step-settings').innerHTML;
+ assert.match(html,/data-routine-field="skip_firmware_updates">/);assert.match(html,/0\.14\.4/);assert.match(html,/BIOS\/UEFI, SSDs, docks/);
+});
+
 test('routine handoff choices default to cleanup and preserve customer preferences',()=>{
  const f=fixture();f.element('routine-new').click();
  assert.equal(f.call('routineDraft.steps[1].finish_options.cleanup_client'),true);

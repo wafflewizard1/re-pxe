@@ -1,5 +1,35 @@
 # Windows client and WinPE
 
+Windows client/WinPE 0.14.4 adds **Skip firmware updates**, enabled by default.
+The Windows install step in a routine pins this option; republish the routine to
+save an explicit override. The installed Windows driver console also has a
+checkbox for the next driver pass. Changing it pauses the automatic countdown
+and saves the choice across restarts. Ordinary Ethernet, storage and other
+device drivers continue to install.
+
+Before DISM offline servicing or PnPUtil installation, the client inspects each
+selected INF. It skips packages with the Windows Firmware class/class GUID,
+UEFI firmware-resource targets, or firmware update registry directives. This
+includes BIOS/UEFI and standard Windows-packaged device firmware updates, such
+as SSD and dock firmware. Filenames and descriptions alone do not classify a
+package as firmware. Local INF installs obey the same option. The final JSON
+and PDF record the policy and skipped packages, separately from failed drivers;
+a skip does not request a driver reboot.
+Packages that use `CopyINF` to stage a firmware INF are also skipped, including
+transitive references, so an ordinary component package cannot queue a firmware
+update indirectly. Unresolvable dependencies stop for review before servicing.
+An explicitly required boot driver excluded by this policy also stops for
+review; choose a driver-only package or allow its firmware dependency.
+
+The option controls packages installed by re-pxe. It cannot cancel firmware
+already queued by an existing image, Windows or a separate vendor updater, and
+does not disable normal Windows updates after customer handoff. Nonstandard
+flashers bundled inside ordinary vendor driver installers are outside the
+standard firmware-INF classification. Older WinPE is rejected when a routine
+requests firmware filtering; use updated boot media for that routine.
+
+Microsoft documents the [firmware INF format](https://learn.microsoft.com/windows-hardware/drivers/bringup/authoring-an-update-driver-package).
+
 An opt-in [Windows-only Secure Boot candidate](windows-secure-boot.md) is available
 for testing with signed iPXE/shim and managed WinPE. It uses a separate DHCP boot
 entry and does not replace the regular ShredOS-capable path.

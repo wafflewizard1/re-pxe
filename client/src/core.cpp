@@ -118,7 +118,7 @@ Json driver_pass_summary(const Json& results){
     for(const auto& result:results){
         const auto status=result.at("status").get<std::string>();
         if(status=="installed")++installed;
-        else if(status=="skipped-no-match-or-better-driver")++skipped;
+        else if(status=="skipped-no-match-or-better-driver"||status=="skipped-firmware-policy")++skipped;
         else if(status=="failed")++failed;
         else throw std::runtime_error("Unknown driver result status");
         reboot=reboot||result.value("rebootRequired",false);
@@ -348,13 +348,14 @@ void validate_config(const Json& config) {
     require(config.is_object(), "Configuration must be an object");
     require(integer_field(config,"schemaVersion",0) == 1, "Unsupported configuration version");
     const std::set<std::string> keys{"schemaVersion","image","sha256","imageIndex",
-        "targetIdentity","scratchDirectory","jobDirectory","recoveryMiB","targetPolicy","bootEx","driverManifest","driverManifestSha256","reportDelivery","windowsUpdate","offlineDriverInfPaths","offlineDriverMode","driverConsole","verifyImage","answerFiles","finishOptions"};
+        "targetIdentity","scratchDirectory","jobDirectory","recoveryMiB","targetPolicy","bootEx","driverManifest","driverManifestSha256","reportDelivery","windowsUpdate","offlineDriverInfPaths","offlineDriverMode","driverConsole","verifyImage","answerFiles","finishOptions","skipFirmwareUpdates"};
     for (auto it = config.begin(); it != config.end(); ++it)
         require(keys.contains(it.key()), "Unknown configuration field: " + it.key());
     for (const auto* key : {"image","sha256","targetIdentity","scratchDirectory","jobDirectory"})
         require(config.contains(key) && config[key].is_string() && !config[key].get<std::string>().empty(),
                 std::string("Missing configuration field: ") + key);
     if(config.contains("verifyImage"))require(config.at("verifyImage").is_boolean(),"verifyImage must be a boolean");
+    (void)skip_firmware_updates(config);
     if(config.contains("finishOptions"))validate_finish_options(config.at("finishOptions"));
     require(digest_valid(config.at("sha256")), "SHA-256 must be 64 lowercase hexadecimal characters");
     require(integer_field(config,"imageIndex",1) >= 1, "Image index must be positive");
@@ -518,7 +519,7 @@ Json deployment_plan(const Json& config, const Json& inventory, const Json& imag
     const auto required = image_bytes + headroom + esp + msr + recovery + 4 * MiB;
     const auto capacity = target.at("sizeBytes").get<unsigned long long>();
     require(capacity >= required, "Target disk is too small for the image, layout and free-space reserve");
-    return {{"schemaVersion", 1}, {"toolVersion", "0.14.3"}, {"readOnly", true}, {"diskWritesPerformed", false},
+    return {{"schemaVersion", 1}, {"toolVersion", "0.14.4"}, {"readOnly", true}, {"diskWritesPerformed", false},
         {"config", config}, {"target", target}, {"image", selected_image}, {"sha256", actual_hash},
         {"resources", resources}, {"requiredBytes", required}, {"preserveOtherDisks", true},
         {"layout", Json::array({{{"role","efi"},{"filesystem","FAT32"},{"sizeMiB",260}},

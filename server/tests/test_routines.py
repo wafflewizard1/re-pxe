@@ -14,7 +14,7 @@ def make(c,p,erase=None,checkpoint=False):
     steps=[{'id':'boot','kind':'boot'}]
     if erase:steps.append({'id':'erase','kind':'erase',**erase})
     if checkpoint:steps.append({'id':'check','kind':'checkpoint','note':'Check certificate'})
-    steps.extend([{'id':'windows','kind':'windows','profile_id':p['id']},{'id':'finish','kind':'finish'}])
+    steps.extend([{'id':'windows','kind':'windows','profile_id':p['id'],'skip_firmware_updates':False},{'id':'finish','kind':'finish'}])
     r=c.post('/api/routines',headers=auth(),json={'name':'Workshop','steps':steps});assert r.status_code==201,r.text
     uid=r.json()['id'];r=c.post('/api/routines/'+uid+'/publish',headers=auth(),json={'expected_generation':1});assert r.status_code==200,r.text
     assert c.put('/api/routine-settings',headers=auth(),json={'default_id':uid}).status_code==200
@@ -192,7 +192,7 @@ def test_migration_preserves_profiles_and_default(lab):
 def test_named_second_disk_requires_updated_media_and_keeps_the_pin(lab):
     c,root,p=lab;install_media(root)
     spec={'name':'Named Windows target','steps':[{'id':'boot','kind':'boot'},
-        {'id':'windows','kind':'windows','profile_id':p['id'],'target_policy':'named-disk','target_identity':TARGET},
+        {'id':'windows','kind':'windows','profile_id':p['id'],'target_policy':'named-disk','target_identity':TARGET,'skip_firmware_updates':False},
         {'id':'finish','kind':'finish'}]}
     uid=c.post('/api/routines',headers=auth(),json=spec).json()['id']
     assert c.post('/api/routines/'+uid+'/publish',headers=auth(),json={'expected_generation':1}).status_code==200
