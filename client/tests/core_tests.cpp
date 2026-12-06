@@ -22,6 +22,20 @@ Json resources(){return Json::array({{{"role","image"},{"resolved",true},{"diskN
     {{"role","scratch"},{"resolved",true},{"diskNumbers",Json::array()}},{{"role","logs"},{"resolved",true},{"diskNumbers",Json::array({2})}}});}
 }
 int main(int argc,char** argv){
+    if(argc>=3&&std::string(argv[1])=="--policy-infs"){
+        unsigned ordinary=0,firmware=0,incomplete=0;
+        for(int i=2;i<argc;++i){
+            const std::filesystem::path path(argv[i]);
+            auto result=firmware_policy_result(Json::object(),path.filename().string(),[&](const std::string& name){
+                std::ifstream input(path.parent_path()/name,std::ios::binary);if(!input)throw std::runtime_error("Missing INF dependency: "+name);
+                return std::string((std::istreambuf_iterator<char>(input)),{});
+            });
+            if(result.is_null())++ordinary;
+            else if(result.at("reason")=="firmware-inspection-unavailable")++incomplete;
+            else ++firmware;
+        }
+        std::cout<<ordinary<<" ordinary, "<<firmware<<" firmware, "<<incomplete<<" incomplete packages inspected without installation\n";return 0;
+    }
     if(argc>=3&&(std::string(argv[1])=="--firmware-infs"||std::string(argv[1])=="--ordinary-infs")){
         const bool expected=std::string(argv[1])=="--firmware-infs";
         for(int i=2;i<argc;++i){
@@ -88,6 +102,29 @@ int main(int argc,char** argv){
         rejects([&]{inspect_firmware_package("device.inf",reader);},"CopyINF inspection cannot escape the package directory");
         files["component.inf"]="[Install]\nCopyINF=%MissingToken%\n";
         rejects([&]{inspect_firmware_package("device.inf",reader);},"Unresolved copied packages cannot bypass firmware filtering");
+        files["device.inf"]="[Version]\nClass=Display\n[Install]\nCopyINF=DisplayAudio\\11.2\\IntcDAud.inf\n";
+        files["displayaudio/11.2/intcdaud.inf"]="[Version]\nClass=MEDIA\n[Install]\nCopyINF=Components\\audio.inf\n";
+        files["displayaudio/11.2/components/audio.inf"]="[Version]\nClass=SoftwareComponent\n";
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="","Allow Intel display audio subdirectories and resolve nested dependencies relative to their INF");
+        files["displayaudio/11.2/components/audio.inf"]=firmware;
+        inspection=inspect_firmware_package("device.inf",reader);
+        check(inspection.at("reason")=="firmware-copyinf-dependency"&&inspection.at("firmwareInf")=="displayaudio/11.2/components/audio.inf","Continue excluding firmware through nested subdirectories");
+        files["device.inf"]="[Install]\nCopyINF=\".\\DisplayAudio/11.2/IntcDAud.inf\"\n";
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="firmware-copyinf-dependency","Support quoted and mixed-separator relative INF paths");
+        for(const std::string unsafe:{"..\\outside.inf","sub/../outside.inf","C:\\outside.inf","C:outside.inf","\\\\server\\share\\outside.inf","/outside.inf","sub/file.inf:stream","sub./file.inf","sub /file.inf","sub//file.inf","sub/nul.inf","sub/file.inf/"}){
+            files["device.inf"]="[Install]\nCopyINF="+unsafe+"\n";
+            rejects([&]{inspect_firmware_package("device.inf",reader);},"Reject unsafe CopyINF path: "+unsafe);
+        }
+        files["device.inf"]="[Version]\nClass=Display\n[Install]\nCopyINF=missing.inf\n";
+        auto uncertain=firmware_policy_result(Json::object(),"device.inf",reader);
+        check(uncertain.at("status")=="skipped-firmware-policy"&&uncertain.at("reason")=="firmware-inspection-unavailable"&&uncertain.contains("inspectionError"),"Record incomplete exported packages without aborting the driver pass");
+        check(!uncertain.at("changed").get<bool>()&&!uncertain.at("rebootRequired").get<bool>()&&!uncertain.contains("exitCode"),"Uninspected packages are never installed or reported as successful installs");
+        check(driver_pass_summary(Json::array({uncertain,driver_install_result(0)})).at("installed")==1,"Continue other drivers after an incomplete package is skipped");
+        check(firmware_policy_result({{"skipFirmwareUpdates",false}},"device.inf",reader).is_null(),"Explicit allow policy does not inspect dependencies");
+        files["device.inf"]="[Install]\nCopyINF=../outside.inf\n";
+        check(firmware_policy_result(Json::object(),"device.inf",reader).at("reason")=="firmware-inspection-unavailable","Unsafe dependencies skip their parent package without running an installer");
+        files["device.inf"]="[Version]\nClass=Net\n";
+        check(firmware_policy_result(Json::object(),"device.inf",reader).is_null(),"Complete ordinary drivers remain installable");
     }
     {
         const std::string hash(64,'a');
@@ -225,7 +262,7 @@ try{
     bad_policy=automatic;bad_policy["managedSelection"]=false;rejects([&]{validate_pxe_automation(bad_policy,candidates);},"Require server-managed image selection");
     bad_policy=automatic;bad_policy["startDelaySeconds"]=0;validate_pxe_automation(bad_policy,candidates);check(true,"Permit an explicitly configured immediate start");
     auto plan=deployment_plan(base,hardware,wim,hash,paths);
-    check(plan["toolVersion"]=="0.14.4","Report current planner version");
+    check(plan["toolVersion"]=="0.14.5","Report current planner version");
     check(plan["readOnly"]==true && plan["diskWritesPerformed"]==false,"Planning must not perform writes");
     check(plan["target"]["number"]==1 && plan["preserveOtherDisks"]==true,"Resolve exactly the requested target");
     check(plan["executionAvailable"]==false,"Execution requires an explicit target policy");

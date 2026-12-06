@@ -39,6 +39,7 @@ bool skip_firmware_updates(const Json& policy);
 std::string firmware_update_reason(std::string_view inf);
 Json inspect_firmware_package(const std::string& inf,const std::function<std::string(const std::string&)>& read);
 Json firmware_skip_result(const std::string& inf,const std::string& reason);
+Json firmware_policy_result(const Json& policy,const std::string& inf,const std::function<std::string(const std::string&)>& read);
 std::string driver_finish_action(const Json& state, const std::string& boot);
 std::string completion_seal_action(const std::string& image_state);
 bool driver_finish_available(const Json& state);

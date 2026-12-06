@@ -54,6 +54,24 @@ std::string uncomment(std::string line){
     }
     return stripped(line);
 }
+std::string relative_inf_path(std::string name){
+    std::replace(name.begin(),name.end(),'\\','/');
+    auto invalid=[&](){throw std::runtime_error("Unsafe or unsupported CopyINF dependency: "+name);};
+    if(name.empty()||name.front()=='/'||name.size()>4096)invalid();
+    std::istringstream path(name);std::string part,result;
+    while(std::getline(path,part,'/')){
+        if(part==".")continue;
+        if(part.empty()||part==".."||part.back()=='.'||part.back()==' '||part.find_first_of(":*?\"<>|")!=std::string::npos||
+           std::any_of(part.begin(),part.end(),[](unsigned char c){return c<32;}))invalid();
+        const auto stem=folded(part.substr(0,part.find('.')));
+        if(stem=="con"||stem=="prn"||stem=="aux"||stem=="nul"||
+           (stem.size()==4&&(stem.starts_with("com")||stem.starts_with("lpt"))&&stem.back()>='0'&&stem.back()<='9'))invalid();
+        if(!result.empty())result+='/';
+        result+=part;
+    }
+    if(name.back()=='/'||!folded(result).ends_with(".inf"))invalid();
+    return result;
+}
 std::vector<std::string> copy_inf_paths(std::string_view bytes){
     std::istringstream input(inf_text(bytes));std::string line,logical,section;
     std::map<std::string,std::vector<std::string>> strings;std::vector<std::string> pending,result;
@@ -81,10 +99,8 @@ std::vector<std::string> copy_inf_paths(std::string_view bytes){
             for(const auto& value:token->second)pending.push_back(name.substr(0,begin)+value+name.substr(end+1));
             continue;
         }
-        // CopyINF names another package's INF, not a directory or arbitrary path.
-        if(name.empty()||!name.ends_with(".inf")||name.find_first_of("/\\:")!=std::string::npos)
-            throw std::runtime_error("Unsafe or unsupported CopyINF dependency");
-        result.push_back(name);
+        // Windows permits subdirectories relative to the referring INF.
+        result.push_back(relative_inf_path(name));
     }
     return result;
 }
@@ -150,14 +166,33 @@ Json firmware_skip_result(const std::string& inf,const std::string& reason){
 }
 
 Json inspect_firmware_package(const std::string& inf,const std::function<std::string(const std::string&)>& read){
-    std::vector<std::string> pending{inf};std::set<std::string> seen;
+    std::vector<std::string> pending{relative_inf_path(inf)};std::set<std::string> seen;
     while(!pending.empty()){
         auto name=pending.back();pending.pop_back();if(!seen.insert(folded(name)).second)continue;
         if(seen.size()>256)throw std::runtime_error("CopyINF package inspection exceeds its bound");
         auto text=read(name),reason=firmware_update_reason(text);
         if(!reason.empty())return {{"reason",name==inf?reason:"firmware-copyinf-dependency"},{"firmwareInf",name},{"detection",reason}};
-        const auto dependencies=copy_inf_paths(text);pending.insert(pending.end(),dependencies.begin(),dependencies.end());
+        const auto slash=name.rfind('/');const auto parent=slash==std::string::npos?std::string():name.substr(0,slash+1);
+        for(const auto& dependency:copy_inf_paths(text)){
+            auto child=parent+dependency;
+            if(child.size()>4096)throw std::runtime_error("CopyINF dependency path exceeds its bound");
+            pending.push_back(std::move(child));
+        }
     }
     return {{"reason",""}};
+}
+Json firmware_policy_result(const Json& policy,const std::string& inf,const std::function<std::string(const std::string&)>& read){
+    if(!skip_firmware_updates(policy))return Json();
+    Json inspected;
+    try{inspected=inspect_firmware_package(inf,read);}
+    catch(const std::exception& e){
+        auto result=firmware_skip_result(inf,"firmware-inspection-unavailable");
+        result["inspectionError"]=std::string(e.what()).substr(0,2048);
+        return result;
+    }
+    auto reason=inspected.at("reason").get<std::string>();if(reason.empty())return Json();
+    auto result=firmware_skip_result(inf,reason);
+    if(inspected.at("firmwareInf").get<std::string>()!=inf)result["firmwareDependency"]=inspected.at("firmwareInf");
+    return result;
 }
 }

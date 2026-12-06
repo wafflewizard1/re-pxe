@@ -210,7 +210,7 @@ Json inventory(){
             {"size_bytes",disk.at("sizeBytes")},{"removable",disk.at("removable")},
             {"bus_type",bus==17?"NVMe":bus==11?"SATA":bus==7?"USB":bus==1?"SCSI":bus==8?"RAID":"Other"}});
     }
-    return {{"specs",specs},{"manufacturer",bios(L"SystemManufacturer")},{"model",bios(L"SystemProductName")},{"schemaVersion",1},{"toolVersion","0.14.4"},{"readOnly",true},{"environment",{{"winpe",winpe()},{"administrator",admin()},
+    return {{"specs",specs},{"manufacturer",bios(L"SystemManufacturer")},{"model",bios(L"SystemProductName")},{"schemaVersion",1},{"toolVersion","0.14.5"},{"readOnly",true},{"environment",{{"winpe",winpe()},{"administrator",admin()},
         {"firmware",firmware==FirmwareTypeUefi?"uefi":firmware==FirmwareTypeBios?"bios":"unknown"},
         {"architecture",system.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_AMD64?"amd64":"unsupported"},
         {"executable",utf8(executable())}}},{"disks",disks},{"volumes",volumes},{"warnings",warnings}};
@@ -452,20 +452,24 @@ public:
     }
 };
 Json firmware_skip_for(const Json& policy,const std::filesystem::path& path,const std::string& inf){
-    if(!skip_firmware_updates(policy))return Json();
     const auto name=utf8(path.filename().wstring());
-    auto inspected=inspect_firmware_package(name,[&](const std::string& dependency){
-        const auto candidate=path.parent_path()/wide(dependency);no_reparse(candidate);
+    auto result=firmware_policy_result(policy,name,[&](const std::string& dependency){
+        const auto candidate=path.parent_path()/wide(dependency);
+        if(!std::filesystem::exists(candidate))throw std::runtime_error("Missing INF or CopyINF dependency: "+dependency);
+        no_reparse(candidate);
         std::ifstream stream(candidate,std::ios::binary|std::ios::ate);if(!stream)throw std::runtime_error("Open INF or CopyINF dependency for firmware inspection: "+dependency);
         const auto size=stream.tellg();if(size<0||static_cast<unsigned long long>(size)>16*MiB)throw std::runtime_error("INF exceeds firmware inspection bound");
         stream.seekg(0);std::string text(static_cast<size_t>(size),'\0');
         if(!text.empty()&&!stream.read(text.data(),static_cast<std::streamsize>(text.size())))throw std::runtime_error("Read INF for firmware inspection");
         return text;
     });
-    auto reason=inspected.at("reason").get<std::string>();if(reason.empty())return Json();
-    auto result=firmware_skip_result(inf,reason);
-    if(inspected.at("firmwareInf").get<std::string>()!=name)result["firmwareDependency"]=inspected.at("firmwareInf");
+    if(!result.is_null())result["inf"]=inf;
     return result;
+}
+std::string firmware_skip_message(const Json& result){
+    if(result.value("reason","")=="firmware-inspection-unavailable")
+        return "Skipped incomplete or uninspectable driver: "+result.at("inf").get<std::string>()+". "+result.value("inspectionError","")+". Supply a complete driver package; other drivers will continue.";
+    return "Skipped firmware update by policy: "+result.at("inf").get<std::string>();
 }
 std::string read_tool_text(const std::filesystem::path& p){std::ifstream stream(p,std::ios::binary);std::string s((std::istreambuf_iterator<char>(stream)),{});if(s.size()>16*1024*1024)throw std::runtime_error("Tool output exceeded bound");s.erase(std::remove(s.begin(),s.end(),'\0'),s.end());return s;}
 std::string loader_guid(const std::string& text){
@@ -536,7 +540,7 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
     plan["blankTargetVerified"]=blank_only;plan["targetWillBeFormatted"]=target_policy=="format-selected-disk";plan["layoutBytes"]=parts;if(!execute)return plan;
     Handle mutex(CreateMutexW(nullptr,TRUE,L"Global\\repxeDeployment"));if(!mutex)fail("Create deployment lock");if(GetLastError()==ERROR_ALREADY_EXISTS)throw std::runtime_error("Another deployment owns the deployment lock");
     auto id=sha256(config_path).substr(0,16);auto jobs=std::filesystem::path(wide(config.at("jobDirectory")));auto job=jobs/(L"deploy-"+wide(id)+L".json");if(std::filesystem::exists(job))throw std::runtime_error("Deployment job already exists; automatic destructive retries are refused");
-    Json state={{"schemaVersion",1},{"toolVersion","0.14.4"},{"id",id},{"stage","preflight"},{"startedUtc",utc_now()},{"plan",plan},{"history",Json::array()},{"diskWritesPerformed",false}};
+    Json state={{"schemaVersion",1},{"toolVersion","0.14.5"},{"id",id},{"stage","preflight"},{"startedUtc",utc_now()},{"plan",plan},{"history",Json::array()},{"diskWritesPerformed",false}};
     auto stage=[&](const char* name){state["stage"]=name;state.erase("progressPercent");if(std::string(name)=="applying-image")state["progressPercent"]=0;state["history"].push_back({{"stage",name},{"utc",utc_now()}});write_json(job,state);std::cerr<<"Deployment stage: "<<name<<"\n";if(progress)progress(state);};
     auto tool=[&](const char* name,std::vector<std::wstring> args,const std::string& input=""){auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");std::function<void(int)> observe;
         if(std::string(name)=="apply")observe=[&](int percent){state["progressPercent"]=percent;state["imageApplyPercent"]=percent;write_json(job,state);if(progress)progress(state);};
@@ -627,7 +631,7 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
                 skipped["required"]=item.at("required");skipped["phase"]="offline";skipped["packageId"]=offline_package.manifest.at("packageId");
                 state["offlineDrivers"].push_back(skipped);write_json(job,state);
                 if(item.at("required").get<bool>())throw std::runtime_error("Required boot driver was excluded by firmware policy: "+inf+". Choose a driver-only package or allow firmware updates.");
-                std::cerr<<"Skipped firmware update by policy: "<<inf<<"\n";continue;
+                std::cerr<<firmware_skip_message(skipped)<<"\n";continue;
             }
             auto name="offline-driver-"+std::to_string(state["offlineDrivers"].size());auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");
             std::cerr<<"Preparing driver "<<state["offlineDrivers"].size()+1<<"/"<<offline.size()<<": "<<inf<<"\n";
@@ -812,7 +816,7 @@ void stage_completion(const std::filesystem::path& volume,const Json& target,con
     std::filesystem::create_directories(root);protect_path(root);
     for(size_t i=0;i<previous_answers.size();++i){auto backup=root/(L"reference-unattend-"+std::to_wstring(i)+L".xml");std::filesystem::copy_file(previous_answers[i],backup);protect_path(backup);std::filesystem::remove(previous_answers[i]);}
     auto exe=root/L"re-pxe.exe";std::filesystem::copy_file(executable(),exe);protect_path(exe);
-    Json state={{"schemaVersion",1},{"toolVersion","0.14.4"},{"id",id},{"stage","awaiting-windows"},{"target",target},{"diskGuid",guid_text(disk_id)},{"windowsPartitionGuid",guid_text(partition_id)},
+    Json state={{"schemaVersion",1},{"toolVersion","0.14.5"},{"id",id},{"stage","awaiting-windows"},{"target",target},{"diskGuid",guid_text(disk_id)},{"windowsPartitionGuid",guid_text(partition_id)},
         {"clientSha256",sha256(exe)},{"kernelSha256",sha256(volume/L"Windows\\System32\\ntoskrnl.exe")},{"imageSha256",config.at("sha256")},{"imageIndex",config.value("imageIndex",1)},
         {"history",Json::array()},{"bootObservations",Json::array()},{"driverActions",Json::array()},{"deliveryStatus","local-only"},{"generalizationPerformed",false}};
     if(config.value("driverConsole",false)){state["driverConsole"]=true;state["driverAutomaticAttempted"]=false;state["windowsUpdateRegistry"]=pause_update_policy(volume/L"Windows");}
@@ -1284,7 +1288,7 @@ void driver_remote_controls(){
         busy=!operation||!worker||state.value("driverInstallationMayBeInProgress",false);
     }
     const auto connection=driver_connection(context);
-    Json request={{"client_version","0.14.4"},{"busy",busy}};
+    Json request={{"client_version","0.14.5"},{"busy",busy}};
     auto response=pxe_api(connection.origin,connection.token,connection.path+"/windows/poll",&request);
     if(!response.contains("command")||response.at("command").is_null())return;
     auto command=response.at("command");validate_windows_command(command,connection.path);
@@ -1325,7 +1329,7 @@ void driver_remote_controls(){
                         // pulse advertises activity without claiming another file.
                         try{
                             completion_pulse(context.root,"completing");
-                            Json pulse={{"client_version","0.14.4"},{"busy",true},{"accept_commands",false}};
+                            Json pulse={{"client_version","0.14.5"},{"busy",true},{"accept_commands",false}};
                             pxe_api(connection.origin,connection.token,connection.path+"/windows/poll",&pulse);
                         }catch(...){}
                     });
@@ -1460,7 +1464,7 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
         auto skipped=firmware_skip_for(state,upload,utf8(upload.wstring()));
         if(!skipped.is_null()){
             skipped["source"]="operator-selected local INF";state["driverActions"].push_back(skipped);save();
-            emit("Skipped firmware update by policy. Turn off Skip firmware updates to allow this package.");return state;
+            emit(firmware_skip_message(skipped));return state;
         }
         stage("installing-drivers");emit("Installing selected local driver using Windows signature checks…");
         try{auto code=run({system_directory()+L"\\pnputil.exe",L"/add-driver",upload.wstring(),L"/install"},"local-driver-install",true);auto result=driver_install_result(code);result["source"]="operator-selected local INF";result["inf"]=utf8(upload.wstring());state["driverActions"].push_back(result);
@@ -1554,7 +1558,7 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
                     auto skipped=firmware_skip_for(state,directory/wide(name),name);
                     if(!skipped.is_null()){
                         skipped["packageId"]=manifest.at("packageId");state["driverActions"].push_back(skipped);pass.push_back(skipped);
-                        state["driverPassSummary"]=driver_pass_summary(pass);save();emit("Skipped firmware update by policy: "+name);continue;
+                        state["driverPassSummary"]=driver_pass_summary(pass);save();emit(firmware_skip_message(skipped));continue;
                     }
                     stage("installing-drivers");emit("Installing driver "+std::to_string(pass.size()+1)+": "+name+"…");auto code=run({system_directory()+L"\\pnputil.exe",L"/add-driver",(directory/wide(name)).wstring(),L"/install"},"console-driver-install",true);
                     auto result=driver_attempt_result(code);result["packageId"]=manifest.at("packageId");result["inf"]=inf;result["log"]=state.at("tools").back().at("log");state["driverActions"].push_back(result);pass.push_back(result);state["driverPassSummary"]=driver_pass_summary(pass);changed=changed||result.at("changed").get<bool>();save();

@@ -90,3 +90,18 @@ def test_old_or_malformed_optional_firmware_evidence_remains_readable(lab):
             'skipFirmwareUpdates':'not-a-boolean','offlineDrivers':5,'driverActions':{}}}),job))
     data=c.get('/api/job-reports/'+job,headers=auth()).json()
     assert data['skip_firmware_updates'] is None and data['firmware_updates_skipped']==[]
+
+
+def test_incomplete_copyinf_package_has_readable_report_evidence(lab):
+    c,root,p=lab;_,job=start_with_specs(c,p)
+    detail='Missing CopyINF dependency: DisplayAudio/11.2/IntcDAud.inf'
+    native={'skipFirmwareUpdates':True,'driverActions':[{'inf':'iigd_dch.inf',
+        'status':'skipped-firmware-policy','reason':'firmware-inspection-unavailable','inspectionError':detail}]}
+    with c.app.state.store.db() as db:
+        db.execute('UPDATE jobs SET report=? WHERE id=?',(json.dumps({'native':native}),job))
+    data=c.get('/api/job-reports/'+job,headers=auth()).json()
+    assert data['firmware_updates_skipped'][0]['detail']==detail
+    response=c.get('/api/job-reports/'+job+'/pdf',headers=auth())
+    assert response.status_code==200,response.text
+    text='\n'.join(page.extract_text() for page in PdfReader(BytesIO(response.content)).pages)
+    assert 'firmware-inspection-unavailable' in text and 'DisplayAudio/11.2/IntcDAud.inf' in text

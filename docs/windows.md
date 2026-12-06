@@ -17,7 +17,13 @@ and PDF record the policy and skipped packages, separately from failed drivers;
 a skip does not request a driver reboot.
 Packages that use `CopyINF` to stage a firmware INF are also skipped, including
 transitive references, so an ordinary component package cannot queue a firmware
-update indirectly. Unresolvable dependencies stop for review before servicing.
+update indirectly. Relative subdirectories are supported, with each dependency
+resolved relative to its referring INF. Absolute paths, parent traversal and
+reparse points remain excluded. In 0.14.5, incomplete or uninspectable packages
+are skipped with reason `firmware-inspection-unavailable` and an `inspectionError`
+in the report; other drivers continue. This includes exported Intel graphics
+packages missing their referenced DisplayAudio companion files. Supply a complete
+driver package to install those drivers while keeping firmware filtering enabled.
 An explicitly required boot driver excluded by this policy also stops for
 review; choose a driver-only package or allow its firmware dependency.
 
