@@ -64,17 +64,22 @@ The generated menu's refresh and back links preserve the flag.
 Both entries use the saved menu theme, background, text size and colours. If the
 firmware cannot provide a graphical console, the menu falls back to text. The
 signed menu also uses the Boot step's start delay (five seconds by default) when
-a supported routine is assigned or selected as the server default. A keypress
-pauses the countdown; Escape and the alternatives/back menu wait for selection.
+a supported routine is assigned or selected as the server default. The signed
+entry shows a themed countdown screen before the interactive routine menu.
+Press **Ctrl+C** during that countdown to pause and open the menu. Ordinary keys
+and empty firmware keyboard events do not stop, restart or shorten the delay.
+The regular entry still pauses on any key. Escape and the alternatives/back
+menu wait for selection; Refresh menu explicitly starts a fresh countdown.
 A zero-second delay disables automatic start, and an unsupported default never
 starts on the Windows-only entry. WinPE's existing drive selection and installation
 countdown remain available.
 
-These features use the upstream iPXE `console` and `choose` commands without
-changing any signed executable. The production loader lacks the regular entry's
-custom empty-input fix: firmware that reports phantom key events can still pause
-the timer. Include unattended countdown and keyboard pause checks in physical
-acceptance testing.
+These features use upstream iPXE commands without changing any signed executable.
+The signed countdown uses one-second `sleep` commands with an explicit Ctrl+C
+cancel path, followed by the assigned selection. This avoids `choose` resetting
+its timeout to zero on empty EFI keyboard events. Pausing or a sleep error opens
+the manual menu; a zero delay or unsupported default does not start a countdown.
+Include unattended countdown and Ctrl+C pause checks in physical acceptance testing.
 
 The WinPE re-pxe application and Windows-stage driver console are unchanged.
 Secure Boot validates the EFI/kernel chain; the menu flag is a routing restriction,

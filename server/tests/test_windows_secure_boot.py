@@ -37,7 +37,8 @@ def menu_start(c):
     response = c.get('/pxe/boot.ipxe', params={'mac': MAC, 'windows_only': 1})
     assert response.status_code == 200, response.text
     assert 'Windows-only Secure Boot candidate' in response.text
-    assert 'choose --timeout 5000 --default assigned --retimeout 0' in response.text
+    assert response.text.count('sleep 1 || goto idle') == 5
+    assert 'goto assigned\nchoose --retimeout 0' in response.text
     url = re.search(r'chain --replace --autofree (http[^\n]*start.ipxe[^\n]*) \|\|', response.text)[1]
     return url.replace('http://127.0.0.1:8089', '')
 
@@ -128,16 +129,20 @@ def test_signed_menu_uses_saved_theme_background_and_pausable_countdown(lab):
     signed = c.get('/pxe/boot.ipxe', params={'mac': MAC, 'windows_only': 1}).text
     regular = c.get('/pxe/boot.ipxe', params={'mac': MAC}).text
     for command in ('console --x 800 --y 600', '--picture http://127.0.0.1:8089/pxe/routines/background.png',
-                    'colour --basic 3 --rgb 0xf0be55 6', 'menu Workshop boot',
-                    'Automatic start in 5 seconds. Any key pauses.',
-                    'choose --timeout 5000 --default assigned --retimeout 0'):
+                    'colour --basic 3 --rgb 0xf0be55 6', 'menu Workshop boot'):
         assert command in signed and command in regular
+    assert 'Automatic start in 5 seconds. Any key pauses.' in regular
+    assert 'choose --timeout 5000 --default assigned --retimeout 0' in regular
+    assert 'Ctrl-C pauses and opens the menu.' in signed
+    assert signed.count('sleep 1 || goto idle') == 5
+    assert '--timeout' not in signed
     assert '|| console || echo Using firmware text console' in signed
     # Leaving the countdown, viewing alternatives or returning with Escape must
     # keep the Windows-only scope and wait for an explicit selection.
     for extra in ({'idle': 1}, {'alternatives': 1}):
         paused = c.get('/pxe/routines/menu.ipxe', params={'mac': MAC, 'windows_only': 1, **extra}).text
-        assert '--timeout' not in paused and 'windows_only=1' in paused
+        assert '--timeout' not in paused and 'sleep 1' not in paused and 'windows_only=1' in paused
+        assert 'goto assigned\nchoose' not in paused
     assert c.get('/pxe/routines/background.png').status_code == 200
 
 
@@ -155,11 +160,29 @@ def test_signed_menu_respects_disabled_timer_and_unsupported_default(lab):
                   json={'expected_generation': draft['generation'] + 1}).status_code == 200
     response = c.get('/pxe/boot.ipxe', params={'mac': MAC, 'windows_only': 1})
     assert '--timeout' not in response.text
+    assert 'sleep 1' not in response.text
     assert 'Automatic start disabled. Select Start assigned.' in response.text
     make(c, profile, {'method': 'zero'})
     response = c.get('/pxe/boot.ipxe', params={'mac': MAC, 'windows_only': 1})
     assert '--timeout' not in response.text and 'item assigned ' not in response.text
+    assert 'sleep 1' not in response.text
     assert 'No assigned or default routine' in response.text
+
+
+@pytest.mark.parametrize('delay', [1,17,300])
+def test_signed_countdown_honours_delay_and_can_only_start_after_every_sleep(lab,delay):
+    c,root,profile=lab;install_media(root);uid=make(c,profile);signed_media(root)
+    draft=c.get('/api/routines',headers=auth()).json()['routines'][0]
+    spec=draft['draft'];spec['steps'][0]['start_delay_seconds']=delay
+    assert c.put('/api/routines/'+uid,headers=auth(),json={'spec':spec,'expected_generation':draft['generation']}).status_code==200
+    assert c.post('/api/routines/'+uid+'/publish',headers=auth(),json={'expected_generation':draft['generation']+1}).status_code==200
+    text=c.get('/pxe/boot.ipxe',params={'mac':MAC,'windows_only':1}).text
+    assert text.count('sleep 1 || goto idle')==delay
+    assert text.index('echo Starting in '+str(delay)+' seconds...')<text.index('echo Starting in 1 seconds...') or delay==1
+    assert text.index('echo Starting in 1 seconds...\nsleep 1 || goto idle\ngoto assigned')<text.index(':assigned\n')
+    assert 'choose --timeout' not in text
+    idle=c.get('/pxe/routines/menu.ipxe',params={'mac':MAC,'windows_only':1,'idle':1}).text
+    assert 'Automatic start paused.' in idle and 'sleep 1' not in idle
 
 
 @pytest.mark.parametrize('change', ['missing-loader', 'missing-windows', 'path', 'scope', 'release-mismatch'])

@@ -739,9 +739,23 @@ def menu_script(store, mac, address, alternatives=False, idle=False, preview=Fal
         if menu.shutdown: lines.append('item shutdown Shut down')
         if menu.firmware: lines.append('item firmware Firmware setup (UEFI)')
         delay = json.loads(chosen['spec'])['steps'][0].get('start_delay_seconds',5) if chosen else 0
+        signed_countdown = windows_only and chosen and not idle and delay
         if chosen and not idle:
-            lines.append('item --gap '+('Automatic start in '+str(delay)+' seconds. Any key pauses.' if delay else 'Automatic start disabled. Select Start assigned.'))
-        flags = '--timeout '+str(delay*1000)+' --default assigned ' if chosen and not idle and delay else ''
+            pause_key = 'Ctrl-C pauses and opens the menu.' if windows_only else 'Any key pauses.'
+            lines.append('item --gap '+('Automatic start in '+str(delay)+' seconds. '+pause_key if delay else 'Automatic start disabled. Select Start assigned.'))
+        elif chosen:
+            lines.append('item --gap Automatic start paused. Select Start assigned or Refresh menu.')
+        if signed_countdown:
+            # The production-signed loader treats even an empty EFI key event as
+            # choose() activity and sets its timer to zero. sleep() instead keeps
+            # its original deadline, consuming noise and checking only Ctrl-C.
+            lines.extend(['echo '+menu.title,'echo Windows-only Secure Boot',
+                          'echo '+menu.start_label+' - '+label(json.loads(chosen['spec'])['name']),
+                          'echo Press Ctrl-C to pause automatic start and open the routine menu.'])
+            for seconds in range(delay,0,-1):
+                lines.extend(['echo Starting in '+str(seconds)+' seconds...', 'sleep 1 || goto idle'])
+            lines.append('goto assigned')
+        flags = '--timeout '+str(delay*1000)+' --default assigned ' if chosen and not idle and delay and not windows_only else ''
         lines.append('choose '+flags+'--retimeout 0 re-pxe-choice || goto idle')
     lines.append('goto ${re-pxe-choice}')
     for key,url in choices:
