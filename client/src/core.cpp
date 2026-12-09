@@ -75,6 +75,11 @@ bool validate_completion_bindings(const Json& state,const std::string& installed
     return changed;
 }
 
+void validate_queued_report(unsigned long long size,const std::string& expected_hash,const std::string& actual_hash){
+    require(size<=NativeReportMaxBytes,"Queued report exceeds 10 MiB");
+    require(actual_hash==expected_hash,"Queued report integrity differs");
+}
+
 Json completion_state_after_reload(Json persisted,const Json& verified){
     require(persisted.is_object(),"Reloaded completion state must be an object");
     require(verified.is_object()&&verified.contains("windowsKernelBinding")&&verified.at("windowsKernelBinding").is_object(),"Verified Windows kernel binding is missing");
@@ -90,13 +95,6 @@ std::string completion_action(const std::string& stage,bool new_boot,bool driver
     }
     if(stage=="complete" || stage=="needs-operator" || stage=="failed")return "stop";
     throw std::runtime_error("Completion stage cannot be retried automatically");
-}
-
-std::string driver_fallback_action(bool problems,int attempts,int maximum,const std::string& last_status){
-    require(maximum>=1 && maximum<=3 && attempts>=0 && attempts<=maximum,"Invalid Windows Update attempt bound");
-    if(!problems)return "seal-oobe";
-    if(attempts>=maximum || (!last_status.empty() && last_status!="succeeded"))return "needs-operator";
-    return "windows-update";
 }
 
 Json driver_install_result(int code){
@@ -120,7 +118,7 @@ Json driver_pass_summary(const Json& results){
     for(const auto& result:results){
         const auto status=result.at("status").get<std::string>();
         if(status=="installed")++installed;
-        else if(status=="skipped-no-match-or-better-driver")++skipped;
+        else if(status=="skipped-no-match-or-better-driver"||status=="skipped-firmware-policy")++skipped;
         else if(status=="failed")++failed;
         else throw std::runtime_error("Unknown driver result status");
         reboot=reboot||result.value("rebootRequired",false);
@@ -168,14 +166,6 @@ std::string completion_seal_action(const std::string& image_state){
     if(image_state=="IMAGE_STATE_SPECIALIZE_RESEAL_TO_OOBE")return "finalize-oobe";
     require(image_state=="IMAGE_STATE_SPECIALIZE_RESEAL_TO_AUDIT"||image_state=="IMAGE_STATE_GENERALIZE_RESEAL_TO_AUDIT","Finish requires the provisioned Audit installation or its verified OOBE checkpoint");
     return "seal-oobe";
-}
-
-bool driver_update_matches(const std::string& hardware_id,const Json& problems){
-    if(hardware_id.empty())return false;
-    auto fold=[](std::string s){std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return std::tolower(c);});return s;};
-    for(const auto& device:problems)for(const auto* key:{"hardwareIds","compatibleIds"})
-        for(const auto& id:device.value(key,Json::array()))if(fold(id.get<std::string>())==fold(hardware_id))return true;
-    return false;
 }
 
 unsigned long long driver_upload_offset(const Json& expected,const Json& remote){
@@ -358,13 +348,14 @@ void validate_config(const Json& config) {
     require(config.is_object(), "Configuration must be an object");
     require(integer_field(config,"schemaVersion",0) == 1, "Unsupported configuration version");
     const std::set<std::string> keys{"schemaVersion","image","sha256","imageIndex",
-        "targetIdentity","scratchDirectory","jobDirectory","recoveryMiB","targetPolicy","bootEx","driverManifest","driverManifestSha256","reportDelivery","windowsUpdate","offlineDriverInfPaths","offlineDriverMode","driverConsole","verifyImage","answerFiles","finishOptions"};
+        "targetIdentity","scratchDirectory","jobDirectory","recoveryMiB","targetPolicy","bootEx","driverManifest","driverManifestSha256","reportDelivery","windowsUpdate","offlineDriverInfPaths","offlineDriverMode","driverConsole","verifyImage","answerFiles","finishOptions","skipFirmwareUpdates"};
     for (auto it = config.begin(); it != config.end(); ++it)
         require(keys.contains(it.key()), "Unknown configuration field: " + it.key());
     for (const auto* key : {"image","sha256","targetIdentity","scratchDirectory","jobDirectory"})
         require(config.contains(key) && config[key].is_string() && !config[key].get<std::string>().empty(),
                 std::string("Missing configuration field: ") + key);
     if(config.contains("verifyImage"))require(config.at("verifyImage").is_boolean(),"verifyImage must be a boolean");
+    (void)skip_firmware_updates(config);
     if(config.contains("finishOptions"))validate_finish_options(config.at("finishOptions"));
     require(digest_valid(config.at("sha256")), "SHA-256 must be 64 lowercase hexadecimal characters");
     require(integer_field(config,"imageIndex",1) >= 1, "Image index must be positive");
@@ -387,6 +378,8 @@ void validate_config(const Json& config) {
     if(config.contains("driverConsole"))require(config.at("driverConsole").is_boolean(),"Invalid driver console option");
     if(config.contains("offlineDriverMode"))require(config.at("offlineDriverMode")=="boot-critical"||config.at("offlineDriverMode")=="all-reviewed","Unsupported offline driver mode");
     if(config.contains("windowsUpdate")){
+        // Legacy configurations may still carry this field. Validate its shape
+        // for compatibility; the client no longer starts Windows Update work.
         const auto& policy=config.at("windowsUpdate");
         require(policy.is_object() && policy.size()==2,"Invalid Windows Update driver policy");
         auto timeout=integer_field(policy,"timeoutSeconds",0),attempts=integer_field(policy,"maxAttempts",0);
@@ -526,7 +519,7 @@ Json deployment_plan(const Json& config, const Json& inventory, const Json& imag
     const auto required = image_bytes + headroom + esp + msr + recovery + 4 * MiB;
     const auto capacity = target.at("sizeBytes").get<unsigned long long>();
     require(capacity >= required, "Target disk is too small for the image, layout and free-space reserve");
-    return {{"schemaVersion", 1}, {"toolVersion", "0.14.1"}, {"readOnly", true}, {"diskWritesPerformed", false},
+    return {{"schemaVersion", 1}, {"toolVersion", "0.14.7"}, {"readOnly", true}, {"diskWritesPerformed", false},
         {"config", config}, {"target", target}, {"image", selected_image}, {"sha256", actual_hash},
         {"resources", resources}, {"requiredBytes", required}, {"preserveOtherDisks", true},
         {"layout", Json::array({{{"role","efi"},{"filesystem","FAT32"},{"sizeMiB",260}},

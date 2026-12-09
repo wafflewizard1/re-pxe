@@ -16,7 +16,7 @@ def setup(lab, count=1):
     path.write_text(json.dumps({'version': '0.14.1'}))
     spec = {'name': 'Automatic single drive', 'steps': [
         {'id': 'boot', 'kind': 'boot'},
-        {'id': 'windows', 'kind': 'windows', 'profile_id': profile['id'], 'target_policy': 'auto-unless-multiple'},
+        {'id': 'windows', 'kind': 'windows', 'profile_id': profile['id'], 'target_policy': 'auto-unless-multiple', 'skip_firmware_updates': False},
         {'id': 'finish', 'kind': 'finish'}]}
     saved = c.post('/api/routines', headers=auth(), json=spec)
     assert saved.status_code == 201, saved.text
@@ -117,7 +117,7 @@ def test_auto_unless_multiple_is_not_an_erasure_policy(lab):
     c, root, profile = lab
     install_media(root)
     spec = {'name': 'Invalid erase policy', 'steps': [{'id': 'boot', 'kind': 'boot'},
-            {'id': 'erase', 'kind': 'erase', 'target_policy': 'auto-unless-multiple'},
+            {'id': 'erase', 'kind': 'erase', 'target_policy': 'auto-unless-multiple', 'skip_firmware_updates': False},
             {'id': 'finish', 'kind': 'finish'}]}
     saved = c.post('/api/routines', headers=auth(), json=spec)
     assert saved.status_code == 201, saved.text

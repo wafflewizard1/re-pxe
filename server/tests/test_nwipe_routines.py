@@ -10,7 +10,7 @@ from test_routines import select,intake
 def graph(c,p,root,method='zero',failure=True):
     path=root/'boot/custom/scripts/failure.ipxe';path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text('#!ipxe\necho ${repxe_serial} ${repxe_error}\nchain ${repxe_continue}\n')
-    steps=[{'id':'boot','kind':'boot'},{'id':'erase','kind':'erase','method':method},{'id':'windows','kind':'windows','profile_id':p['id']},
+    steps=[{'id':'boot','kind':'boot'},{'id':'erase','kind':'erase','method':method},{'id':'windows','kind':'windows','profile_id':p['id'],'skip_firmware_updates':False},
            *([{'id':'failure','kind':'ipxe','ipxe_path':'scripts/failure.ipxe'}] if failure else []),{'id':'finish','kind':'finish'}]
     edges=[{'source':'boot','target':'erase'},{'source':'erase','target':'windows'},{'source':'windows','target':'finish'}]
     if failure:edges += [{'source':'erase','target':'failure','outcome':'failure'},{'source':'failure','target':'finish'}]

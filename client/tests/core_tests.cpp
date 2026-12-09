@@ -2,6 +2,8 @@
 #include <repxe/windows_controls.hpp>
 #include <functional>
 #include <fstream>
+#include <filesystem>
+#include <map>
 #include <iostream>
 #include <stdexcept>
 
@@ -20,6 +22,141 @@ Json resources(){return Json::array({{{"role","image"},{"resolved",true},{"diskN
     {{"role","scratch"},{"resolved",true},{"diskNumbers",Json::array()}},{{"role","logs"},{"resolved",true},{"diskNumbers",Json::array({2})}}});}
 }
 int main(int argc,char** argv){
+    if(argc>=3&&std::string(argv[1])=="--policy-infs"){
+        unsigned ordinary=0,firmware=0,incomplete=0;
+        for(int i=2;i<argc;++i){
+            const std::filesystem::path path(argv[i]);
+            auto result=firmware_policy_result(Json::object(),path.filename().string(),[&](const std::string& name){
+                std::ifstream input(path.parent_path()/name,std::ios::binary);if(!input)throw std::runtime_error("Missing INF dependency: "+name);
+                return std::string((std::istreambuf_iterator<char>(input)),{});
+            });
+            if(result.is_null())++ordinary;
+            else if(result.at("reason")=="firmware-inspection-unavailable")++incomplete;
+            else ++firmware;
+        }
+        std::cout<<ordinary<<" ordinary, "<<firmware<<" firmware, "<<incomplete<<" incomplete packages inspected without installation\n";return 0;
+    }
+    if(argc>=3&&(std::string(argv[1])=="--firmware-infs"||std::string(argv[1])=="--ordinary-infs")){
+        const bool expected=std::string(argv[1])=="--firmware-infs";
+        for(int i=2;i<argc;++i){
+            const std::filesystem::path path(argv[i]);
+            auto inspection=inspect_firmware_package(path.filename().string(),[&](const std::string& name){
+                std::ifstream input(path.parent_path()/name,std::ios::binary);if(!input)throw std::runtime_error("Open real INF fixture or dependency: "+name);
+                return std::string((std::istreambuf_iterator<char>(input)),{});
+            });
+            check((!inspection.at("reason").get<std::string>().empty())==expected,std::string("Unexpected firmware classification: ")+argv[i]);
+        }
+        std::cout<<checks<<" real INF classifications passed\n";return 0;
+    }
+    {
+        Json driver={{"class","SCSIAdapter"},{"instanceId","PCI\\VEN_8086&DEV_467F&SUBSYS_0B291028\\3&123"},
+                     {"service","iaStorVD"},{"inf","oem7.inf"},{"started",true},{"startType",0},
+                     {"provider","Intel Corporation"},{"driverVersion","19.5.1.1040"}};
+        auto selected=[&](const Json& value){return dell_boot_storage_plan("Dell Inc.",Json::array({value}));};
+        auto plan=selected(driver);check(plan.size()==1&&plan[0]["required"]==true,"Preserve an active Dell Intel VMD boot driver");
+        check(plan[0]["source"]=="winpe-active-dell-storage","Record the running WinPE controller as the source");
+        check(dell_boot_storage_plan("LENOVO",Json::array({driver})).empty(),"Dell rollout does not select drivers on other vendors");
+        check(dell_boot_storage_plan("Dell Inc.",Json::array()).empty(),"AHCI and native NVMe need no OEM driver carryover");
+        for(const std::string service:{"iaStorAC","iaStorVD","iaStorVD21","iaStorAVC","iaStorV"}){auto d=driver;d["service"]=service;check(selected(d).size()==1,"Recognize Intel boot service: "+service);}
+        auto d=driver;d["started"]=false;check(selected(d).empty(),"Do not carry drivers from stopped controllers");
+        d=driver;d["service"]="stornvme";check(selected(d).empty(),"Do not carry an unrelated storage driver");
+        d=driver;d["class"]="Firmware";check(selected(d).empty(),"Firmware devices are not boot storage controllers");
+        d=driver;d["inf"]="iastorv.inf";check(selected(d).empty(),"Do not export inbox driver packages");
+        check(dell_boot_storage_plan("DELL INC.",Json::array({driver,driver})).size()==1,"Export each shared OEM package once");
+        for(const std::string inf:{"","../oem7.inf","C:\\Windows\\INF\\oem7.inf","oem7.inf:other","oemfoo.inf"}){d=driver;d["inf"]=inf;rejects([&]{selected(d);},"Reject unsafe or missing controller INF");}
+        d=driver;d["instanceId"]="PCI\\VEN_1022&DEV_1234";rejects([&]{selected(d);},"Reject non-Intel controller identities");
+        d=driver;d["startType"]=3;rejects([&]{selected(d);},"Do not mark a demand-start driver ready for first boot");
+        d=driver;d["provider"]="";rejects([&]{selected(d);},"Require complete driver identity");
+        rejects([&]{dell_boot_storage_plan("Dell Inc.",Json(std::vector<Json>(257,driver)));},"Bound controller inspection");
+    }
+    {
+        check(skip_firmware_updates(Json::object()),"Firmware updates are skipped by default");
+        check(!skip_firmware_updates({{"skipFirmwareUpdates",false}}),"Technician can allow firmware updates");
+        rejects([]{skip_firmware_updates({{"skipFirmwareUpdates","false"}});},"Firmware policy requires a boolean");
+        auto policy=config();policy["skipFirmwareUpdates"]=false;validate_config(policy);
+        policy["skipFirmwareUpdates"]=1;rejects([&]{validate_config(policy);},"Invalid configuration firmware policy is refused");
+        const std::string firmware="[Version]\r\nClass = Firmware ; system capsule\r\n";
+        check(firmware_update_reason(firmware)=="firmware-class","Detect a system firmware INF");
+        check(firmware_update_reason("[Version]\nClass=\"fIrMwArE\"\n")=="firmware-class","Class matching handles quotes and case");
+        check(firmware_update_reason("[Version]\nClass=SoftwareComponent\nClassGuid={F2E7DD72-6468-4E36-B6F1-6488F42C1B52}\n")=="firmware-class-guid","Detect firmware by its class GUID");
+        check(firmware_update_reason("[Version]\nClass=%Type%\n[Strings]\nType=\"Firmware\"\n")=="firmware-class","Resolve INF string aliases");
+        check(firmware_update_reason("[Version]\nClass=%Type%\n[Strings.0409]\nType=Firmware\n")=="firmware-class","Inspect localized class aliases");
+        check(firmware_update_reason("[Version]\nClass=Firm\\\nware\n")=="firmware-class","Inspect logical continuation lines");
+        check(firmware_update_reason("[Version]\nClass=Extension\n[Devices.NTamd64]\n%Device%=Install,UEFI\\RES_{6bd4efb9-23cc-4b4a-ac37-016517413e9a}\n")=="uefi-firmware-resource","Detect UEFI resource targets in extension packages");
+        check(firmware_update_reason("[Version]\nClass=SoftwareComponent\n[Update.AddReg]\nHKR,,FirmwareId,,{6bd4efb9-23cc-4b4a-ac37-016517413e9a}\nHKR,,FirmwareFilename,,%13%\\image.bin\n")=="firmware-update-directives","Detect firmware update registry directives");
+        for(const auto* kind:{"Net","SCSIAdapter","HDC","System","SoftwareComponent","Extension"})
+            check(firmware_update_reason(std::string("[Version]\nClass=")+kind+"\n").empty(),"Retain ordinary hardware and component drivers");
+        check(firmware_update_reason("[Version]\nClass=Net\n; Class=Firmware\n[Strings]\nDescription=\"BIOS Firmware driver\"\n").empty(),"Names and comments cannot misclassify normal drivers");
+        check(firmware_update_reason("[Version]\nClass=Net\n[Strings]\nDescription=\"UEFI\\RES_{6bd4efb9-23cc-4b4a-ac37-016517413e9a}\"\n").empty(),"Descriptions are not hardware targets");
+        for(bool little:{true,false}){
+            std::string utf16=little?std::string("\xff\xfe",2):std::string("\xfe\xff",2);
+            for(char c:firmware){utf16+=little?c:'\0';utf16+=little?'\0':c;}
+            check(firmware_update_reason(utf16)=="firmware-class","Detect UTF-16 firmware packages");
+        }
+        check(firmware_update_reason(std::string("\xef\xbb\xbf")+firmware)=="firmware-class","Detect UTF-8 BOM firmware packages");
+        const std::u16string unicode_alias=u"[Version]\nClass=%\u4e00%\n[Strings]\n\u4e00=Net\n\u4e01=Firmware\nDescription=\U0001F600\n";
+        std::string unicode_inf("\xff\xfe",2);
+        for(auto c:unicode_alias){unicode_inf+=static_cast<char>(c&255);unicode_inf+=static_cast<char>(c>>8);}
+        check(firmware_update_reason(unicode_inf).empty(),"Preserve distinct Unicode INF aliases and valid surrogate pairs");
+        rejects([]{firmware_update_reason(std::string("\xff\xfe\x00\xd8",4));},"Reject unpaired UTF-16 surrogates");
+        rejects([]{firmware_update_reason(std::string("\xff\xfe\x41",3));},"Reject truncated UTF-16 instead of allowing an uninspected package");
+        rejects([]{firmware_update_reason(std::string("Class=Net\0Class=Firmware",24));},"Reject embedded NUL directives");
+        auto skipped=firmware_skip_result("bios/update.inf","firmware-class");
+        check(!skipped.contains("exitCode")&&!skipped.at("changed").get<bool>()&&!skipped.at("rebootRequired").get<bool>(),"A policy skip never invents an installation or reboot");
+        auto summary=driver_pass_summary(Json::array({skipped,driver_install_result(259),driver_install_result(0)}));
+        check(summary.at("skipped")==2&&summary.at("installed")==1&&summary.at("failed")==0,"Firmware skips are distinct successful policy decisions");
+        rejects([]{firmware_skip_result("driver.inf","");},"Firmware skips require evidence");
+        std::map<std::string,std::string> files{
+            {"device.inf","[Version]\nClass=Net\n[Install]\nCopyINF=component.inf\n"},
+            {"component.inf","[Version]\nClass=Extension\n"}};
+        auto reader=[&](const std::string& name){return files.at(name);};
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="","Allow copied ordinary component packages");
+        files["component.inf"]="[Version]\nClass=System\n[Install]\nCopyINF=\"capsule.inf\" ; nested update\n";
+        files["capsule.inf"]=firmware;
+        auto inspection=inspect_firmware_package("device.inf",reader);
+        check(inspection.at("reason")=="firmware-copyinf-dependency"&&inspection.at("firmwareInf")=="capsule.inf","Prevent indirect firmware staging through CopyINF");
+        files["component.inf"]="[Version]\nClass=Extension\n[Install]\nCopyINF=%UpdateInf%\n[Strings]\nUpdateInf=\"capsule.inf\"\n";
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="firmware-copyinf-dependency","Inspect tokenized CopyINF references");
+        files["component.inf"]="[Version]\nClass=Extension\n[Install]\nCopyINF=device.inf\n";
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="","CopyINF cycles do not hang inspection");
+        files["component.inf"]="[Install]\nCopyINF=../outside.inf\n";
+        rejects([&]{inspect_firmware_package("device.inf",reader);},"CopyINF inspection cannot escape the package directory");
+        files["component.inf"]="[Install]\nCopyINF=%MissingToken%\n";
+        rejects([&]{inspect_firmware_package("device.inf",reader);},"Unresolved copied packages cannot bypass firmware filtering");
+        files["device.inf"]="[Version]\nClass=Display\n[Install]\nCopyINF=DisplayAudio\\11.2\\IntcDAud.inf\n";
+        files["displayaudio/11.2/intcdaud.inf"]="[Version]\nClass=MEDIA\n[Install]\nCopyINF=Components\\audio.inf\n";
+        files["displayaudio/11.2/components/audio.inf"]="[Version]\nClass=SoftwareComponent\n";
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="","Allow Intel display audio subdirectories and resolve nested dependencies relative to their INF");
+        files["displayaudio/11.2/components/audio.inf"]=firmware;
+        inspection=inspect_firmware_package("device.inf",reader);
+        check(inspection.at("reason")=="firmware-copyinf-dependency"&&inspection.at("firmwareInf")=="displayaudio/11.2/components/audio.inf","Continue excluding firmware through nested subdirectories");
+        files["device.inf"]="[Install]\nCopyINF=\".\\DisplayAudio/11.2/IntcDAud.inf\"\n";
+        check(inspect_firmware_package("device.inf",reader).at("reason")=="firmware-copyinf-dependency","Support quoted and mixed-separator relative INF paths");
+        for(const std::string unsafe:{"..\\outside.inf","sub/../outside.inf","C:\\outside.inf","C:outside.inf","\\\\server\\share\\outside.inf","/outside.inf","sub/file.inf:stream","sub./file.inf","sub /file.inf","sub//file.inf","sub/nul.inf","sub/file.inf/"}){
+            files["device.inf"]="[Install]\nCopyINF="+unsafe+"\n";
+            rejects([&]{inspect_firmware_package("device.inf",reader);},"Reject unsafe CopyINF path: "+unsafe);
+        }
+        files["device.inf"]="[Version]\nClass=Display\n[Install]\nCopyINF=missing.inf\n";
+        auto uncertain=firmware_policy_result(Json::object(),"device.inf",reader);
+        check(uncertain.at("status")=="skipped-firmware-policy"&&uncertain.at("reason")=="firmware-inspection-unavailable"&&uncertain.contains("inspectionError"),"Record incomplete exported packages without aborting the driver pass");
+        check(!uncertain.at("changed").get<bool>()&&!uncertain.at("rebootRequired").get<bool>()&&!uncertain.contains("exitCode"),"Uninspected packages are never installed or reported as successful installs");
+        check(driver_pass_summary(Json::array({uncertain,driver_install_result(0)})).at("installed")==1,"Continue other drivers after an incomplete package is skipped");
+        check(firmware_policy_result({{"skipFirmwareUpdates",false}},"device.inf",reader).is_null(),"Explicit allow policy does not inspect dependencies");
+        files["device.inf"]="[Install]\nCopyINF=../outside.inf\n";
+        check(firmware_policy_result(Json::object(),"device.inf",reader).at("reason")=="firmware-inspection-unavailable","Unsafe dependencies skip their parent package without running an installer");
+        files["device.inf"]="[Version]\nClass=Net\n";
+        check(firmware_policy_result(Json::object(),"device.inf",reader).is_null(),"Complete ordinary drivers remain installable");
+    }
+    {
+        const std::string hash(64,'a');
+        check(NativeReportMaxBytes==10*MiB,"Native reports support exactly 10 MiB");
+        validate_queued_report(512*1024+1,hash,hash);
+        validate_queued_report(NativeReportMaxBytes,hash,hash);
+        rejects([&]{validate_queued_report(NativeReportMaxBytes+1,hash,hash);},"Reject reports above 10 MiB");
+        rejects([&]{validate_queued_report(NativeReportMaxBytes,hash,std::string(64,'b'));},"Retain report hash integrity at the larger size limit");
+        try{validate_queued_report(NativeReportMaxBytes+1,hash,hash);}
+        catch(const std::exception& e){check(std::string(e.what())=="Queued report exceeds 10 MiB","Distinguish oversized reports from changed contents");}
+    }
     {
         const std::string job="11111111-2222-3333-4444-555555555555",id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",path="/api/client-jobs/"+job;
         Json command={{"id",id},{"job_id",job},{"action","restart"}};
@@ -146,7 +283,7 @@ try{
     bad_policy=automatic;bad_policy["managedSelection"]=false;rejects([&]{validate_pxe_automation(bad_policy,candidates);},"Require server-managed image selection");
     bad_policy=automatic;bad_policy["startDelaySeconds"]=0;validate_pxe_automation(bad_policy,candidates);check(true,"Permit an explicitly configured immediate start");
     auto plan=deployment_plan(base,hardware,wim,hash,paths);
-    check(plan["toolVersion"]=="0.14.1","Report current planner version");
+    check(plan["toolVersion"]=="0.14.7","Report current planner version");
     check(plan["readOnly"]==true && plan["diskWritesPerformed"]==false,"Planning must not perform writes");
     check(plan["target"]["number"]==1 && plan["preserveOtherDisks"]==true,"Resolve exactly the requested target");
     check(plan["executionAvailable"]==false,"Execution requires an explicit target policy");
@@ -289,17 +426,6 @@ try{
     int installed_count=0,skipped_count=0;bool reboot=false;
     for(int code:{259,0,3010,259}){auto result=driver_install_result(code);installed_count+=result.at("changed").get<bool>();skipped_count+=!result.at("changed").get<bool>();reboot=reboot||result.at("rebootRequired").get<bool>();}
     check(installed_count==2 && skipped_count==2 && reboot,"Continue a mixed driver pass after non-applicable INFs");
-    check(driver_fallback_action(false,0,2,"")=="seal-oobe","Healthy devices skip Windows Update");
-    check(driver_fallback_action(true,0,2,"")=="windows-update","Unresolved devices start bounded driver fallback");
-    check(driver_fallback_action(true,1,2,"succeeded")=="windows-update","Successful attempt can retry after verified reboot");
-    for(const auto* status:{"failed","timed-out","no-applicable-drivers","interrupted"})check(driver_fallback_action(true,1,2,status)=="needs-operator","Failed or interrupted operations do not repeat");
-    check(driver_fallback_action(true,2,2,"succeeded")=="needs-operator","Bound driver update retries");
-    rejects([&]{driver_fallback_action(true,1,4,"");},"Reject unbounded driver attempts");
-    Json unresolved=Json::array({{{"hardwareIds",Json::array({"PCI\\VEN_1234&DEV_5678"})},{"compatibleIds",Json::array({"PCI\\CC_0200"})}}});
-    check(driver_update_matches("pci\\ven_1234&dev_5678",unresolved),"Match driver hardware IDs case insensitively");
-    check(driver_update_matches("PCI\\CC_0200",unresolved),"Match unresolved compatible IDs");
-    check(!driver_update_matches("PCI\\VEN_4321",unresolved),"Exclude healthy or unrelated driver updates");
-    check(!driver_update_matches("",unresolved),"Do not match missing update IDs");
     copy=base;copy["windowsUpdate"]={{"timeoutSeconds",60},{"maxAttempts",1}};validate_config(copy);
     copy["windowsUpdate"]["timeoutSeconds"]=0;rejects([&]{validate_config(copy);},"Reject unbounded Windows Update timeouts");
     copy=package;copy["bootCriticalInfPaths"]=Json::array({"driver.inf"});validate_driver_manifest(copy);

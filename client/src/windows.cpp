@@ -1,6 +1,7 @@
 #include <repxe/windows.hpp>
-#include <repxe/windows_update.hpp>
+#include <repxe/json_file.hpp>
 #include <repxe/windows_trust.hpp>
+#include <repxe/boot_storage.hpp>
 #include <repxe/operation_lock.hpp>
 #include <repxe/state_file.hpp>
 #include <repxe/completion_startup.hpp>
@@ -127,7 +128,8 @@ public:
 
 std::string utf8(const std::wstring& text){if(text.empty())return {};int length=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);if(!length)fail("Encode UTF-8");std::string value(length,'\0');WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),value.data(),length,nullptr,nullptr);return value;}
 std::wstring wide(const std::string& text){if(text.empty())return {};int length=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),nullptr,0);if(!length)fail("Decode UTF-8");std::wstring value(length,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),value.data(),length);return value;}
-Json read_json(const std::filesystem::path& path){if(std::filesystem::file_size(path)>1024*1024)throw std::runtime_error("Configuration exceeds 1 MiB");std::ifstream stream(path,std::ios::binary);if(!stream)throw std::runtime_error("Cannot read configuration");return Json::parse(stream);}
+Json read_json(const std::filesystem::path& path){return read_json_file(path,MiB,"Configuration exceeds 1 MiB");}
+static Json read_completion_state(const std::filesystem::path& path){return read_json_file(path,CompletionStateMaxBytes,"Completion state exceeds 16 MiB");}
 void write_json(const std::filesystem::path& path,const Json& value){
     persist_state_file(path,value.dump(2)+"\n");
 }
@@ -209,7 +211,7 @@ Json inventory(){
             {"size_bytes",disk.at("sizeBytes")},{"removable",disk.at("removable")},
             {"bus_type",bus==17?"NVMe":bus==11?"SATA":bus==7?"USB":bus==1?"SCSI":bus==8?"RAID":"Other"}});
     }
-    return {{"specs",specs},{"manufacturer",bios(L"SystemManufacturer")},{"model",bios(L"SystemProductName")},{"schemaVersion",1},{"toolVersion","0.14.1"},{"readOnly",true},{"environment",{{"winpe",winpe()},{"administrator",admin()},
+    return {{"specs",specs},{"manufacturer",bios(L"SystemManufacturer")},{"model",bios(L"SystemProductName")},{"schemaVersion",1},{"toolVersion","0.14.7"},{"readOnly",true},{"environment",{{"winpe",winpe()},{"administrator",admin()},
         {"firmware",firmware==FirmwareTypeUefi?"uefi":firmware==FirmwareTypeBios?"bios":"unknown"},
         {"architecture",system.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_AMD64?"amd64":"unsupported"},
         {"executable",utf8(executable())}}},{"disks",disks},{"volumes",volumes},{"warnings",warnings}};
@@ -450,6 +452,69 @@ public:
         if(!SetVolumeMountPointW(root.c_str(),volume.c_str()))fail("Mount generated partition");roots.push_back(root);return root;
     }
 };
+Json firmware_skip_for(const Json& policy,const std::filesystem::path& path,const std::string& inf){
+    const auto name=utf8(path.filename().wstring());
+    auto result=firmware_policy_result(policy,name,[&](const std::string& dependency){
+        const auto candidate=path.parent_path()/wide(dependency);
+        if(!std::filesystem::exists(candidate))throw std::runtime_error("Missing INF or CopyINF dependency: "+dependency);
+        no_reparse(candidate);
+        std::ifstream stream(candidate,std::ios::binary|std::ios::ate);if(!stream)throw std::runtime_error("Open INF or CopyINF dependency for firmware inspection: "+dependency);
+        const auto size=stream.tellg();if(size<0||static_cast<unsigned long long>(size)>16*MiB)throw std::runtime_error("INF exceeds firmware inspection bound");
+        stream.seekg(0);std::string text(static_cast<size_t>(size),'\0');
+        if(!text.empty()&&!stream.read(text.data(),static_cast<std::streamsize>(text.size())))throw std::runtime_error("Read INF for firmware inspection");
+        return text;
+    });
+    if(!result.is_null())result["inf"]=inf;
+    return result;
+}
+std::string firmware_skip_message(const Json& result){
+    if(result.value("reason","")=="firmware-inspection-unavailable")
+        return "Skipped incomplete or uninspectable driver: "+result.at("inf").get<std::string>()+". "+result.value("inspectionError","")+". Supply a complete driver package; other drivers will continue.";
+    return "Skipped firmware update by policy: "+result.at("inf").get<std::string>();
+}
+struct BootStorageExport {
+    Json evidence;
+    std::filesystem::path inf;
+    std::vector<std::unique_ptr<Handle>> locks;
+};
+std::vector<std::unique_ptr<BootStorageExport>> export_boot_storage(const Json& plan,const std::filesystem::path& root,
+        const std::function<void(const std::string&,const std::vector<std::wstring>&)>& run){
+    std::vector<std::unique_ptr<BootStorageExport>> result;if(plan.empty())return result;
+    if(!std::filesystem::create_directory(root))throw std::runtime_error("Boot-storage export directory already exists");
+    restrict_state_path(root);
+    for(const auto& controller:plan){
+        const auto published=controller.at("inf").get<std::string>();
+        auto original=std::filesystem::path(system_directory()).parent_path()/L"INF"/wide(published);no_reparse(original);
+        Handle original_lock(CreateFileW(original.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+        if(!original_lock||!trusted_microsoft_windows_file(original))throw std::runtime_error("Active Dell storage INF has no trusted Microsoft catalog: "+published);
+        const auto expected=sha256(original);auto directory=root/wide(published);
+        if(!std::filesystem::create_directory(directory))throw std::runtime_error("Boot-storage package directory already exists");
+        restrict_state_path(directory);
+        run("export-storage-"+published,{system_directory()+L"\\pnputil.exe",L"/export-driver",wide(published),directory.wstring()});
+        auto package=std::make_unique<BootStorageExport>();package->evidence=controller;Json files=Json::array();unsigned long long bytes=0;
+        for(const auto& entry:std::filesystem::recursive_directory_iterator(directory)){
+            no_reparse(entry.path());if(entry.is_directory())continue;
+            if(!entry.is_regular_file()||files.size()>=512)throw std::runtime_error("Exported Dell storage package exceeds its file bound");
+            const auto size=entry.file_size();if(size>256*MiB||bytes>256*MiB-size)throw std::runtime_error("Exported Dell storage package exceeds its size bound");bytes+=size;
+            auto locked=std::make_unique<Handle>(CreateFileW(entry.path().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+            if(!*locked)fail("Lock exported Dell storage driver");
+            const auto hash=sha256(entry.path());
+            if(!_wcsicmp(entry.path().extension().c_str(),L".inf")&&hash==expected){
+                if(!package->inf.empty())throw std::runtime_error("Exported Dell storage INF is ambiguous");
+                package->inf=entry.path();
+            }
+            if(!_wcsicmp(entry.path().extension().c_str(),L".sys")&&!trusted_microsoft_windows_file(entry.path()))throw std::runtime_error("Exported Dell storage driver has no trusted Microsoft signature");
+            files.push_back({{"path",utf8(std::filesystem::relative(entry.path(),directory).generic_wstring())},{"size",size},{"sha256",hash}});
+            package->locks.push_back(std::move(locked));
+        }
+        if(package->inf.empty())throw std::runtime_error("Driver export did not retain the active Dell storage INF");
+        auto skipped=firmware_skip_for(Json::object(),package->inf,published);
+        if(!skipped.is_null())throw std::runtime_error("Active Dell boot-storage package cannot pass firmware inspection: "+skipped.dump());
+        package->evidence["publishedInf"]=published;package->evidence["inf"]=utf8(package->inf.filename().wstring());
+        package->evidence["sha256"]=expected;package->evidence["files"]=files;result.push_back(std::move(package));
+    }
+    return result;
+}
 std::string read_tool_text(const std::filesystem::path& p){std::ifstream stream(p,std::ios::binary);std::string s((std::istreambuf_iterator<char>(stream)),{});if(s.size()>16*1024*1024)throw std::runtime_error("Tool output exceeded bound");s.erase(std::remove(s.begin(),s.end(),'\0'),s.end());return s;}
 std::string loader_guid(const std::string& text){
     std::regex pattern(R"(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})");
@@ -516,10 +581,13 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
     }else if(!config.value("verifyImage",true))throw std::runtime_error("Skipping image verification requires an approved PXE routine selection");
     else validate_blank_deployment(config,status,scratch,free_bytes(wide(config.at("scratchDirectory"))),plan["image"]["totalBytes"].get<unsigned long long>());
     auto parts=gpt_layout(target.at("sizeBytes").get<unsigned long long>(),config.value("recoveryMiB",1536),sector_size(preflight_disk.value));
+    const auto hardware=inventory();
+    const auto storage_plan=dell_boot_storage_plan(hardware.at("manufacturer").get<std::string>(),boot_storage_controllers());
+    plan["bootStorageDrivers"]=storage_plan;
     plan["blankTargetVerified"]=blank_only;plan["targetWillBeFormatted"]=target_policy=="format-selected-disk";plan["layoutBytes"]=parts;if(!execute)return plan;
     Handle mutex(CreateMutexW(nullptr,TRUE,L"Global\\repxeDeployment"));if(!mutex)fail("Create deployment lock");if(GetLastError()==ERROR_ALREADY_EXISTS)throw std::runtime_error("Another deployment owns the deployment lock");
     auto id=sha256(config_path).substr(0,16);auto jobs=std::filesystem::path(wide(config.at("jobDirectory")));auto job=jobs/(L"deploy-"+wide(id)+L".json");if(std::filesystem::exists(job))throw std::runtime_error("Deployment job already exists; automatic destructive retries are refused");
-    Json state={{"schemaVersion",1},{"toolVersion","0.14.1"},{"id",id},{"stage","preflight"},{"startedUtc",utc_now()},{"plan",plan},{"history",Json::array()},{"diskWritesPerformed",false}};
+    Json state={{"schemaVersion",1},{"toolVersion","0.14.7"},{"id",id},{"stage","preflight"},{"startedUtc",utc_now()},{"plan",plan},{"history",Json::array()},{"diskWritesPerformed",false}};
     auto stage=[&](const char* name){state["stage"]=name;state.erase("progressPercent");if(std::string(name)=="applying-image")state["progressPercent"]=0;state["history"].push_back({{"stage",name},{"utc",utc_now()}});write_json(job,state);std::cerr<<"Deployment stage: "<<name<<"\n";if(progress)progress(state);};
     auto tool=[&](const char* name,std::vector<std::wstring> args,const std::string& input=""){auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");std::function<void(int)> observe;
         if(std::string(name)=="apply")observe=[&](int percent){state["progressPercent"]=percent;state["imageApplyPercent"]=percent;write_json(job,state);if(progress)progress(state);};
@@ -528,6 +596,8 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
         state["tools"].push_back({{"name",name},{"exitCode",code},{"log",utf8(log.wstring())}});write_json(job,state);if(code)throw std::runtime_error(std::string(name)+" failed with exit code "+std::to_string(code));return log;};
     Mounts mounts;stage("preflight");
     try{
+        // Validate and export the active OEM controller packages before formatting.
+        auto storage=export_boot_storage(storage_plan,jobs/(L"boot-storage-"+wide(id)),[&](const std::string& name,const std::vector<std::wstring>& args){tool(name.c_str(),args);});
         // Request write access only after every read-only guard and job collision check.
         Handle disk(CreateFileW(wide(target.at("devicePath")).c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));if(!disk)fail("Open validated target for preparation");
         check_bound_disk(disk.value,target);const auto msr=guid(L"{e3c9e316-0b5c-4db8-817d-f92df00215ae}");CREATE_DISK initialize{};initialize.PartitionStyle=PARTITION_STYLE_GPT;initialize.Gpt.DiskId=new_guid();initialize.Gpt.MaxPartitionCount=128;
@@ -605,6 +675,13 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
         if(!offline.empty())stage("installing-offline-drivers");
         for(const auto& item:offline){
             const auto inf=item.at("inf").get<std::string>();verify_roots();
+            auto skipped=firmware_skip_for(config,offline_package.directory/wide(inf),inf);
+            if(!skipped.is_null()){
+                skipped["required"]=item.at("required");skipped["phase"]="offline";skipped["packageId"]=offline_package.manifest.at("packageId");
+                state["offlineDrivers"].push_back(skipped);write_json(job,state);
+                if(item.at("required").get<bool>())throw std::runtime_error("Required boot driver was excluded by firmware policy: "+inf+". Choose a driver-only package or allow firmware updates.");
+                std::cerr<<firmware_skip_message(skipped)<<"\n";continue;
+            }
             auto name="offline-driver-"+std::to_string(state["offlineDrivers"].size());auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");
             std::cerr<<"Preparing driver "<<state["offlineDrivers"].size()+1<<"/"<<offline.size()<<": "<<inf<<"\n";
             auto code=run_logged({system_directory()+L"\\dism.exe",L"/Image:"+roots[2],L"/Add-Driver",L"/Driver:"+(offline_package.directory/wide(inf)).wstring(),L"/ScratchDir:"+wide(config.at("scratchDirectory")),L"/LogPath:"+(jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L"-dism.log")).wstring()},log,"",900000);
@@ -613,6 +690,18 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
             if(code==1460||code==1641)throw std::runtime_error("Offline driver servicing state is uncertain; deployment requires review");
             if(code&&code!=3010&&item.at("required").get<bool>())throw std::runtime_error("Required boot driver failed: "+inf+" ("+std::to_string(code)+")");
             if(code&&code!=3010)std::cerr<<"Driver deferred to the Windows repair pass: "<<inf<<"\n";
+        }
+        auto add_storage=[&](const std::filesystem::path& image,const BootStorageExport& package,const std::string& phase){
+            verify_roots();const auto name="boot-storage-"+phase+"-"+package.evidence.at("publishedInf").get<std::string>();
+            auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");
+            const auto code=run_logged({system_directory()+L"\\dism.exe",L"/Image:"+image.wstring(),L"/Add-Driver",L"/Driver:"+package.inf.wstring(),L"/ScratchDir:"+wide(config.at("scratchDirectory")),L"/LogPath:"+(jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L"-dism.log")).wstring()},log,"",900000);
+            state["tools"].push_back({{"name",name},{"exitCode",code},{"log",utf8(log.wstring())}});write_json(job,state);
+            if(code!=0&&code!=3010)throw std::runtime_error("Required Dell storage driver failed in "+phase+": "+std::to_string(code));
+        };
+        for(const auto& package:storage){
+            stage("installing-offline-drivers");add_storage(roots[2],*package,"windows");
+            auto evidence=package->evidence;evidence["phase"]="boot-storage";evidence["status"]="prepared";evidence["recoveryStatus"]="pending";
+            state["offlineDrivers"].push_back(evidence);write_json(job,state);
         }
         if(metadata){
             // PXE initialized WinPE and the firmware clock to UTC. A reference
@@ -623,7 +712,20 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
         verify_roots();std::vector<std::wstring> boot={system_directory()+L"\\bcdboot.exe",windows.wstring(),L"/s",roots[0].substr(0,2),L"/f",L"UEFI",L"/v"};if(config.value("bootEx",false))boot.push_back(L"/bootex");tool("bcdboot",boot);if(!file_exists(std::filesystem::path(roots[0])/L"EFI\\Microsoft\\Boot\\BCD"))throw std::runtime_error("Boot files were not created");stage("boot-configured");
         auto winre=windows/L"System32\\Recovery\\Winre.wim";if(!file_exists(winre))throw std::runtime_error("Windows recovery image is missing; deployment cannot be marked ready");
         if(std::filesystem::file_size(winre)+256*MiB>free_bytes(roots[3]))throw std::runtime_error("Recovery partition lacks image and servicing space");
-        auto re=std::filesystem::path(roots[3])/L"Recovery\\WindowsRE";std::filesystem::create_directories(re);std::filesystem::copy_file(winre,re/L"Winre.wim");state["recovery"]={{"sha256",sha256(re/L"Winre.wim")},{"path",utf8(re.wstring())},{"status","copied"}};
+        auto re=std::filesystem::path(roots[3])/L"Recovery\\WindowsRE";std::filesystem::create_directories(re);std::filesystem::copy_file(winre,re/L"Winre.wim");
+        if(!storage.empty()){
+            auto mount=std::filesystem::path(wide(config.at("scratchDirectory")))/L"boot-storage-winre";std::filesystem::create_directory(mount);restrict_state_path(mount);
+            verify_roots();tool("mount-storage-recovery",{system_directory()+L"\\dism.exe",L"/Mount-Image",L"/ImageFile:"+(re/L"Winre.wim").wstring(),L"/Index:1",L"/MountDir:"+mount.wstring(),L"/ScratchDir:"+wide(config.at("scratchDirectory"))});
+            try{
+                for(const auto& package:storage)add_storage(mount,*package,"recovery");
+                verify_roots();tool("commit-storage-recovery",{system_directory()+L"\\dism.exe",L"/Unmount-Image",L"/MountDir:"+mount.wstring(),L"/Commit",L"/ScratchDir:"+wide(config.at("scratchDirectory"))});
+            }catch(...){
+                try{tool("discard-storage-recovery",{system_directory()+L"\\dism.exe",L"/Unmount-Image",L"/MountDir:"+mount.wstring(),L"/Discard"});}catch(...){}
+                throw;
+            }
+            for(auto& evidence:state["offlineDrivers"])if(evidence.value("source","")=="winpe-active-dell-storage")evidence["recoveryStatus"]="prepared";
+        }
+        state["recovery"]={{"sha256",sha256(re/L"Winre.wim")},{"path",utf8(re.wstring())},{"status","copied"}};
         verify_roots();tool("register-recovery",{(windows/L"System32\\reagentc.exe").wstring(),L"/setreimage",L"/path",re.wstring(),L"/target",windows.wstring()});
         auto bcd=std::filesystem::path(roots[0])/L"EFI\\Microsoft\\Boot\\BCD";auto bcd_log=tool("bcd-info",{system_directory()+L"\\bcdedit.exe",L"/store",bcd.wstring(),L"/enum",L"all",L"/v"});state["recovery"]["windowsLoaderGuid"]=loader_guid(read_tool_text(bcd_log));state["recovery"]["status"]="registered-offline";
         // Online specialize/completion enables and validates WinRE; this stage registers its location.
@@ -788,19 +890,18 @@ void stage_completion(const std::filesystem::path& volume,const Json& target,con
     std::filesystem::create_directories(root);protect_path(root);
     for(size_t i=0;i<previous_answers.size();++i){auto backup=root/(L"reference-unattend-"+std::to_wstring(i)+L".xml");std::filesystem::copy_file(previous_answers[i],backup);protect_path(backup);std::filesystem::remove(previous_answers[i]);}
     auto exe=root/L"re-pxe.exe";std::filesystem::copy_file(executable(),exe);protect_path(exe);
-    Json state={{"schemaVersion",1},{"toolVersion","0.14.1"},{"id",id},{"stage","awaiting-windows"},{"target",target},{"diskGuid",guid_text(disk_id)},{"windowsPartitionGuid",guid_text(partition_id)},
+    Json state={{"schemaVersion",1},{"toolVersion","0.14.7"},{"id",id},{"stage","awaiting-windows"},{"target",target},{"diskGuid",guid_text(disk_id)},{"windowsPartitionGuid",guid_text(partition_id)},
         {"clientSha256",sha256(exe)},{"kernelSha256",sha256(volume/L"Windows\\System32\\ntoskrnl.exe")},{"imageSha256",config.at("sha256")},{"imageIndex",config.value("imageIndex",1)},
         {"history",Json::array()},{"bootObservations",Json::array()},{"driverActions",Json::array()},{"deliveryStatus","local-only"},{"generalizationPerformed",false}};
-    if(config.value("driverConsole",false)){state["driverConsole"]=true;state["driverAutomaticAttempted"]=false;if(!config.contains("windowsUpdate"))state["windowsUpdateRegistry"]=pause_update_policy(volume/L"Windows");}
+    if(config.value("driverConsole",false)){state["driverConsole"]=true;state["driverAutomaticAttempted"]=false;state["windowsUpdateRegistry"]=pause_update_policy(volume/L"Windows");}
     state["imageVerification"]={{"sha256Checked",config.value("verifyImage",true)},{"expectedSha256",config.at("sha256")}};
-    state["offlineDrivers"]=offline;
+    state["offlineDrivers"]=offline;state["skipFirmwareUpdates"]=skip_firmware_updates(config);
     if(config.contains("finishOptions")){
         validate_finish_options(config.at("finishOptions"));state["finishOptions"]=config.at("finishOptions");state["finishOptions"].erase("account_password");
         std::string original=config.contains("answerFiles")?answer_content(config,"oobe"):"<unattend xmlns=\"urn:schemas-microsoft-com:unattend\"><settings pass=\"oobeSystem\"><component name=\"Microsoft-Windows-Deployment\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\"><Reseal><Mode>OOBE</Mode></Reseal></component></settings></unattend>";
         auto saved=root/L"answer-customer.xml";write_text_new(saved,finish_answer_xml(original,config.at("finishOptions")));protect_path(saved);state["finalAnswerSha256"]=sha256(saved);
         if(pxe){auto staging=volume/L".re-pxeStage";verify_protected(staging);auto owner=staging/L"re-pxe-owner.json";write_json(owner,{{"installationId",id},{"clientSha256",state.at("clientSha256")}});protect_path(owner);state["pxeStagingCleanup"]=true;}
     }
-    if(config.contains("windowsUpdate")){state["windowsUpdatePolicy"]=config.at("windowsUpdate");state["windowsUpdateAttempts"]=Json::array();state["windowsUpdateRegistry"]=pause_update_policy(volume/L"Windows");}
     auto package=read_driver_package(config);
     if(!package.manifest.is_null()){
         auto drivers=root/L"drivers";std::filesystem::create_directory(drivers);protect_path(drivers);
@@ -931,7 +1032,7 @@ Json deliver_queue(const std::filesystem::path& root){
         auto secret=root/L"delivery-secret.json";if(std::filesystem::exists(secret)){verify_protected(secret);std::filesystem::remove(secret);}return queue;
     }
     auto report=root/L"report.json",secret=root/L"delivery-secret.json";verify_protected(report);verify_protected(secret);
-    if(sha256(report)!=queue.at("sha256").get<std::string>() || std::filesystem::file_size(report)>512*1024)throw std::runtime_error("Queued report integrity differs");
+    validate_queued_report(std::filesystem::file_size(report),queue.at("sha256").get<std::string>(),sha256(report));
     auto payload=read_tool_text(report);auto delivery=read_delivery_config({{"reportDelivery",utf8(secret.wstring())}});
     queue["attempts"]=queue.value("attempts",0)+1;queue["lastAttemptUtc"]=utc_now();write_json(file,queue);protect_path(file);
     try{
@@ -939,7 +1040,7 @@ Json deliver_queue(const std::filesystem::path& root){
         auto endpoint=delivery.at("endpoint").get<std::string>();auto end=endpoint.rfind("/report"),begin=endpoint.rfind('/',end-1);auto id=endpoint.substr(begin+1,end-begin-1);
         if(ack.at("accepted")!=true || ack.at("sha256")!=queue.at("sha256") || ack.at("jobId")!=id)throw std::runtime_error("Report acknowledgement binding differs");
         queue["acknowledgement"]=ack;write_json(file,queue);protect_path(file);
-        auto state=read_json(root/L"completion.json");
+        auto state=read_completion_state(root/L"completion.json");
         if(state.value("stage",std::string())=="complete"&&state.value("finishOptions",Json::object()).value("save_report_desktop",false)){
             const auto origin=endpoint.substr(0,endpoint.find("/api/")),base="/api/client-jobs/"+id+"/customer-report";
             auto manifest=server_request(origin,delivery.at("token"),base,L"GET");
@@ -1021,7 +1122,7 @@ CompletionInstallation completion_installation(const std::filesystem::path& offl
     if(offline.empty() && _wcsicmp(std::filesystem::path(executable()).c_str(),exe.c_str()))throw std::runtime_error("Completion must run from its protected installed location");
     if(!admin())throw std::runtime_error("Completion requires an elevated Audit user");
     verify_protected(root);verify_protected(exe);verify_protected(file);
-    auto state=read_json(file);
+    auto state=read_completion_state(file);
     const auto kernel=windows/L"System32\\ntoskrnl.exe";no_reparse(kernel);
     Handle kernel_lock(CreateFileW(kernel.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));if(!kernel_lock)fail("Lock completion kernel for verification");
     const auto kernel_hash=sha256(kernel);
@@ -1057,22 +1158,10 @@ Json deliver_report(const std::filesystem::path& offline){
     write_json(installed.file,state);protect_path(installed.file);finalize_customer_handoff(installed.windows,installed.root,state);return queue;
 }
 
-Json windows_update_worker(){
-    auto installed=completion_installation({});auto& state=installed.state;
-    auto image_state=registry_text(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State",L"ImageState");
-    if(image_state.find(L"RESEAL_TO_AUDIT")==std::wstring::npos||state.at("stage")!="updating-drivers"||!state.contains("windowsUpdatePolicy"))throw std::runtime_error("Driver worker requires a protected pending Audit completion");
-    OperationLock lock(L"Global\\repxeDriverUpdate");if(!lock)throw std::runtime_error("Driver worker is already running");
-    const auto attempt=state.at("windowsUpdateAttempts").size();if(!attempt||attempt>3)throw std::runtime_error("Invalid driver update attempt");
-    auto result=installed.root/(L"windows-update-"+std::to_wstring(attempt)+L".json");
-    if(std::filesystem::exists(result))throw std::runtime_error("Driver attempt already has evidence; do not replay it");
-    auto persist=[&](const Json& report){write_json(result,report);protect_path(result);};
-    return update_unresolved_drivers(device_status().at("problems"),state.at("windowsUpdatePolicy").at("timeoutSeconds"),persist);
-}
-
 Json complete_windows(const std::string& mode){
     auto installed=completion_installation({});auto windows=installed.windows,root=installed.root,exe=installed.exe,file=installed.file;auto state=installed.state;
     OperationLock mutex(L"Global\\repxeCompletion");if(!mutex)return {{"stage","already-running"}};
-    state=completion_state_after_reload(read_json(file),installed.state);
+    state=completion_state_after_reload(read_completion_state(file),installed.state);
     if(state.at("stage")=="complete"){
         if(mode!="finish")return state;
         // Report retry is transport-only: do not run drivers, recovery or Sysprep again.
@@ -1121,7 +1210,7 @@ Json complete_windows(const std::string& mode){
         }
         if(state.contains("trustedServerCertificateSha256")){auto certificate=root/L"server-ca.der";verify_protected(certificate);if(sha256(certificate)!=state.at("trustedServerCertificateSha256").get<std::string>())throw std::runtime_error("Provisioned server certificate changed");install_public_root(certificate);}
         if(!state.value("driverConsole",false)||state["bootObservations"].empty()||state["bootObservations"].back().at("bootId")!=boot)state["bootObservations"].push_back({{"bootId",boot},{"uptimeMs",GetTickCount64()},{"imageState",image_state},{"utc",utc_now()}});
-        // Scan immediately; server drivers precede the bounded Windows Update fallback.
+        // Scan immediately after the server driver pass.
         run(L"pnputil.exe",{L"/scan-devices"},"device-scan");Sleep(5000);
         state["hardware"]=hardware_summary();state["drivers"]=device_status();
         if(current=="awaiting-windows"){
@@ -1138,6 +1227,11 @@ Json complete_windows(const std::string& mode){
                 state["driversBeforeInstallation"]=state.at("drivers");stage("installing-drivers");
                 for(const auto& inf:manifest.at("infPaths")){
                     auto path=drivers/wide(inf),log=root/(L"driver-"+std::to_wstring(state["driverActions"].size())+L".log");
+                    auto skipped=firmware_skip_for(state,path,inf.get<std::string>());
+                    if(!skipped.is_null()){
+                        skipped["packageId"]=manifest.at("packageId");state["driverActions"].push_back(skipped);
+                        state["driverPassSummary"]=driver_pass_summary(state.at("driverActions"));write_json(file,state);protect_path(file);continue;
+                    }
                     auto code=run_logged({system_directory()+L"\\pnputil.exe",L"/add-driver",path.wstring(),L"/install"},log,"",900000);
                     state["driverActions"].push_back({{"packageId",manifest.at("packageId")},{"inf",inf},{"exitCode",code},{"rebootRequired",code==3010},{"log",utf8(log.wstring())}});write_json(file,state);protect_path(file);
                     auto result=driver_attempt_result(code);state["driverActions"].back().update(result);state["driverPassSummary"]=driver_pass_summary(state.at("driverActions"));write_json(file,state);protect_path(file);
@@ -1155,34 +1249,6 @@ Json complete_windows(const std::string& mode){
             state["technicianFinish"]["sealedUtc"]=utc_now();
             // Retain earlier diagnostics and current unresolved devices as report evidence.
             write_json(file,state);protect_path(file);
-        }
-        if(mode!="finish"&&state.contains("windowsUpdatePolicy")){
-            auto& attempts=state["windowsUpdateAttempts"];auto last=attempts.empty()?std::string():attempts.back().value("status",std::string("interrupted"));
-            action=driver_fallback_action(!state["drivers"]["problems"].empty(),static_cast<int>(attempts.size()),state["windowsUpdatePolicy"].at("maxAttempts"),last);
-            if(action=="windows-update"){
-                attempts.push_back({{"status","running"},{"startedUtc",utc_now()},{"unresolvedDevices",state["drivers"]["problems"]}});
-                stage("updating-drivers");
-                auto index=attempts.size();auto timeout=state["windowsUpdatePolicy"].at("timeoutSeconds").get<DWORD>();
-                auto log=root/(L"windows-update-"+std::to_wstring(index)+L".log");
-                const auto code=run_logged({exe.wstring(),L"update-drivers"},log,"",(timeout+60)*1000);
-                auto evidence=root/(L"windows-update-"+std::to_wstring(index)+L".json");Json result;
-                if(std::filesystem::exists(evidence)){verify_protected(evidence);if(std::filesystem::file_size(evidence)>256*1024)throw std::runtime_error("Driver update evidence exceeds bound");result=read_json(evidence);}
-                else result={{"status","failed"},{"error","Driver update worker did not record a result"}};
-                if(code!=0||result.value("status",std::string())=="running"){
-                    result["status"]=code==ERROR_TIMEOUT?"timed-out":"failed";result["error"]="Driver worker stopped without a completed operation";result["installationMayBeInProgress"]=true;
-                }
-                attempts.back()["result"]=result;attempts.back()["status"]=result.value("status",std::string("failed"));attempts.back()["workerExitCode"]=code;attempts.back()["finishedUtc"]=utc_now();
-                write_json(file,state);protect_path(file);
-                run(L"pnputil.exe",{L"/scan-devices"},"post-update-scan");Sleep(5000);state["drivers"]=device_status();
-                if(result.at("status")=="succeeded"){
-                    // All successful attempts receive a new boot before verification,
-                    // including installs that report no explicit restart requirement.
-                    state["checkpointBootId"]=boot;state["checkpointReason"]="verify Windows Update drivers after restart";stage("reboot-pending");
-                    run(L"shutdown.exe",{L"/r",L"/t",L"10"},"driver-update-reboot");return state;
-                }
-                state["error"]=result.value("error",std::string("Windows Update found no applicable driver for the remaining devices"));action="needs-operator";
-            }
-            if(action=="needs-operator"&&!state.contains("error"))state["error"]="Unresolved devices remain after the configured Windows Update attempt limit";
         }
         if(action=="needs-operator"){if(!state.contains("windowsUpdateAttempts")||state["windowsUpdateAttempts"].empty()||!state["windowsUpdateAttempts"].back().value("result",Json::object()).value("installationMayBeInProgress",false))restore_update_policy(state);completion_trigger(false,exe.wstring());clean_completion_answers(windows);state["startupTriggerRemoved"]=true;stage("needs-operator");persist_report(root,state);return state;}
         // Refresh components after the driver's final scan, including newly named GPUs.
@@ -1275,8 +1341,8 @@ Json driver_session_snapshot(){
 void driver_session_pulse(){
     thread_local std::filesystem::path root;
     if(root.empty()){auto installed=completion_installation({});driver_environment(installed);root=installed.root;}
-    const auto file=root/L"completion.json";verify_protected(file);if(std::filesystem::file_size(file)>4*MiB)throw std::runtime_error("Driver state exceeds heartbeat bound");
-    auto state=read_json(file);if(state.value("stage",std::string())=="complete")return;const bool attention=state.value("stage",std::string())=="driver-menu"&&(state.contains("error")||(state.contains("drivers")&&!state.at("drivers").at("problems").empty()));
+    const auto file=root/L"completion.json";verify_protected(file);if(std::filesystem::file_size(file)>CompletionStateMaxBytes)throw std::runtime_error("Driver state exceeds heartbeat bound");
+    auto state=read_completion_state(file);if(state.value("stage",std::string())=="complete")return;const bool attention=state.value("stage",std::string())=="driver-menu"&&(state.contains("error")||(state.contains("drivers")&&!state.at("drivers").at("problems").empty()));
     completion_pulse(root,attention?"needs-operator":"completing",attention?state.value("error",std::string("Devices need drivers. Open the driver console for details.")):std::string());
 }
 
@@ -1287,8 +1353,8 @@ void driver_remote_controls(){
     if(!cached){cached=completion_installation({});driver_environment(*cached);}
     const auto& context=*cached;
     verify_protected(context.file);
-    if(std::filesystem::file_size(context.file)>4*MiB)throw std::runtime_error("Driver state exceeds control bound");
-    auto state=read_json(context.file);
+    if(std::filesystem::file_size(context.file)>CompletionStateMaxBytes)throw std::runtime_error("Driver state exceeds control bound");
+    auto state=read_completion_state(context.file);
     if(state.value("stage",std::string())=="complete")return;
     bool busy;
     {
@@ -1296,7 +1362,7 @@ void driver_remote_controls(){
         busy=!operation||!worker||state.value("driverInstallationMayBeInProgress",false);
     }
     const auto connection=driver_connection(context);
-    Json request={{"client_version","0.14.1"},{"busy",busy}};
+    Json request={{"client_version","0.14.7"},{"busy",busy}};
     auto response=pxe_api(connection.origin,connection.token,connection.path+"/windows/poll",&request);
     if(!response.contains("command")||response.at("command").is_null())return;
     auto command=response.at("command");validate_windows_command(command,connection.path);
@@ -1305,7 +1371,7 @@ void driver_remote_controls(){
     if(action!="file"){
         operation=std::make_unique<OperationLock>(L"Global\\repxeCompletion");
         worker=std::make_unique<OperationLock>(L"Global\\repxeDriverUpdate");
-        if(!*operation||!*worker||read_json(context.file).value("driverInstallationMayBeInProgress",false))return;
+        if(!*operation||!*worker||read_completion_state(context.file).value("driverInstallationMayBeInProgress",false))return;
     }
     const auto receipt_file=context.root/L"windows-control-receipts.json";
     Json receipts=Json::object();
@@ -1337,11 +1403,11 @@ void driver_remote_controls(){
                         // pulse advertises activity without claiming another file.
                         try{
                             completion_pulse(context.root,"completing");
-                            Json pulse={{"client_version","0.14.1"},{"busy",true},{"accept_commands",false}};
+                            Json pulse={{"client_version","0.14.7"},{"busy",true},{"accept_commands",false}};
                             pxe_api(connection.origin,connection.token,connection.path+"/windows/poll",&pulse);
                         }catch(...){}
                     });
-                    if(sha256(staged)!=command.at("sha256"))throw std::runtime_error("Uploaded desktop file hash differs");
+                    if(sha256(staged)!=command.at("sha256").get<std::string>())throw std::runtime_error("Uploaded desktop file hash differs");
                     PWSTR known=nullptr;
                     if(FAILED(SHGetKnownFolderPath(FOLDERID_Desktop,KF_FLAG_CREATE,nullptr,&known)))throw std::runtime_error("Cannot locate the signed-in user's Desktop");
                     std::filesystem::path desktop(known);CoTaskMemFree(known);no_reparse(desktop);
@@ -1355,7 +1421,7 @@ void driver_remote_controls(){
                     result["path"]=utf8(destination.wstring());std::filesystem::remove(staged);
                 }catch(...){std::error_code ec;std::filesystem::remove(staged,ec);throw;}
             }else{
-                auto current=completion_state_after_reload(read_json(installed.file),installed.state);
+                auto current=completion_state_after_reload(read_completion_state(installed.file),installed.state);
                 completion_trigger(true,installed.exe.wstring());current["startupTriggerRemoved"]=false;
                 current["startupTrigger"]="HKLM Run + auditUser";
                 if(action=="restart"){
@@ -1394,8 +1460,8 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
         OperationLock finish_lock(L"Global\\repxeCompletion");
         if(!finish_lock)throw std::runtime_error("Another driver operation is running");
         OperationLock worker_lock(L"Global\\repxeDriverUpdate");
-        if(!worker_lock)throw std::runtime_error("A Windows Update driver operation is still running");
-        state=completion_state_after_reload(read_json(file),installed.state);next=driver_finish_action(state,boot_identity());
+        if(!worker_lock)throw std::runtime_error("A previous driver update operation is still running");
+        state=completion_state_after_reload(read_completion_state(file),installed.state);next=driver_finish_action(state,boot_identity());
         const auto live_seal=completion_seal_action(utf8(registry_text(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State",L"ImageState")));
         if(live_seal=="finalize-oobe"&&next=="checkpoint-reboot")throw std::runtime_error("OOBE is already sealed but its driver restart checkpoint is incomplete; preserve the report and review the saved restart evidence");
         if(state.contains("error")||state.contains("sealedImageState")){
@@ -1425,7 +1491,7 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
     }
     OperationLock mutex(L"Global\\repxeCompletion");
     if(!mutex)throw std::runtime_error("Another driver operation is running");
-    state=completion_state_after_reload(read_json(file),installed.state);
+    state=completion_state_after_reload(read_completion_state(file),installed.state);
     auto emit=[&](const std::string& line){if(output)output(line);};
     auto save=[&]{write_json(file,state);protect_path(file);};
     auto restart=[&](const std::filesystem::path& log){
@@ -1433,6 +1499,11 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
     };
     auto stage=[&](const char* name){state["stage"]=name;state["history"].push_back({{"stage",name},{"utc",utc_now()}});save();completion_pulse(root,name);};
     auto run=[&](const std::vector<std::wstring>& args,const std::string& name,bool driver_install=false){auto log=root/(wide(name)+L"-"+wide(guid_text(new_guid()))+L".log");auto code=run_logged(args,log,"",driver_install?900000:INFINITE);state["tools"].push_back({{"name",name},{"exitCode",code},{"log",utf8(log.wstring())}});save();if(!driver_install&&code&&code!=3010)throw std::runtime_error(name+" failed with exit code "+std::to_string(code));return code;};
+    if(action=="skip-firmware"||action=="allow-firmware"){
+        state["skipFirmwareUpdates"]=action=="skip-firmware";state["driverStagedInstalled"]=false;
+        state["history"].push_back({{"stage",state.at("stage")},{"utc",utc_now()},{"reason","firmware-policy-changed"},{"skipFirmwareUpdates",state.at("skipFirmwareUpdates")}});
+        save();emit(skip_firmware_updates(state)?"Firmware updates will be skipped. Previously queued updates are unchanged.":"Firmware updates are allowed for the next driver pass.");return state;
+    }
     const auto boot=boot_identity();
     if(state["bootObservations"].empty()||state["bootObservations"].back().at("bootId")!=boot){state["bootObservations"].push_back({{"bootId",boot},{"uptimeMs",GetTickCount64()},{"imageState",utf8(registry_text(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Setup\\State",L"ImageState"))},{"utc",utc_now()}});save();}
     const auto previous=state.at("stage").get<std::string>();
@@ -1463,6 +1534,12 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
     if(action=="local-inf"&&(state.value("driverInstallationMayBeInProgress",false)||state.value("driverRebootRequired",false)))throw std::runtime_error("Restart before installing more drivers");
     if(action=="local-inf"){
         no_reparse(upload);if(!std::filesystem::is_regular_file(upload)||_wcsicmp(upload.extension().c_str(),L".inf"))throw std::runtime_error("Choose a signed INF and retain its supporting files beside it");
+        Handle inf_lock(CreateFileW(upload.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));if(!inf_lock)fail("Lock selected local INF");
+        auto skipped=firmware_skip_for(state,upload,utf8(upload.wstring()));
+        if(!skipped.is_null()){
+            skipped["source"]="operator-selected local INF";state["driverActions"].push_back(skipped);save();
+            emit(firmware_skip_message(skipped));return state;
+        }
         stage("installing-drivers");emit("Installing selected local driver using Windows signature checks…");
         try{auto code=run({system_directory()+L"\\pnputil.exe",L"/add-driver",upload.wstring(),L"/install"},"local-driver-install",true);auto result=driver_install_result(code);result["source"]="operator-selected local INF";result["inf"]=utf8(upload.wstring());state["driverActions"].push_back(result);
             if(!result.at("changed").get<bool>()){state.erase("error");stage("driver-menu");emit("Skipped: no matching device, or Windows already uses a better/newer driver.");return state;}
@@ -1533,7 +1610,7 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
         emit("Upload validated and added to the driver library for this model. Local files and logs have been retained.");state["driverUploads"].push_back({{"id",id},{"sha256",spec.at("sha256")},{"utc",utc_now()}});state.erase("pendingDriverUpload");save();return ready;
         }catch(const std::exception& e){state["driverUploadError"]=e.what();save();throw;}
     }
-    if(action!="install"&&action!="update")throw std::runtime_error("Unknown driver action");
+    if(action!="install")throw std::runtime_error("Unknown driver action");
     if(state.value("driverInstallationMayBeInProgress",false)||state.value("driverRebootRequired",false))throw std::runtime_error("Restart before installing more drivers");
     state["driverAutomaticAttempted"]=true;state.erase("error");save();bool changed=false;Json pass=Json::array();
     try{
@@ -1552,6 +1629,11 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
                     auto folded=[](std::string text){std::transform(text.begin(),text.end(),text.begin(),[](unsigned char c){return std::tolower(c);});return text;};
                     std::sort(grouped.begin(),grouped.end(),[&](const Json& a,const Json& b){return folded(a.at("path"))<folded(b.at("path"));});
                     if(!seen.insert(Json{{"files",grouped},{"inf",name.substr(prefix.size())}}.dump()).second)continue;
+                    auto skipped=firmware_skip_for(state,directory/wide(name),name);
+                    if(!skipped.is_null()){
+                        skipped["packageId"]=manifest.at("packageId");state["driverActions"].push_back(skipped);pass.push_back(skipped);
+                        state["driverPassSummary"]=driver_pass_summary(pass);save();emit(firmware_skip_message(skipped));continue;
+                    }
                     stage("installing-drivers");emit("Installing driver "+std::to_string(pass.size()+1)+": "+name+"…");auto code=run({system_directory()+L"\\pnputil.exe",L"/add-driver",(directory/wide(name)).wstring(),L"/install"},"console-driver-install",true);
                     auto result=driver_attempt_result(code);result["packageId"]=manifest.at("packageId");result["inf"]=inf;result["log"]=state.at("tools").back().at("log");state["driverActions"].push_back(result);pass.push_back(result);state["driverPassSummary"]=driver_pass_summary(pass);changed=changed||result.at("changed").get<bool>();save();
                     if(code==259)emit("Skipped "+name+": no matching device, or Windows already uses a better/newer driver.");
@@ -1586,22 +1668,6 @@ Json driver_session_action(const std::string& action,const std::filesystem::path
             run({system_directory()+L"\\pnputil.exe",L"/scan-devices"},"console-after-driver-scan");Sleep(5000);
         }
         state["drivers"]=device_status();state["hardware"]=hardware_summary();
-        if((action=="update"||state.contains("windowsUpdatePolicy"))&&!state.at("drivers").at("problems").empty()){
-            if(!state.contains("windowsUpdatePolicy"))state["windowsUpdatePolicy"]={{"timeoutSeconds",900},{"maxAttempts",2}};
-            if(!state.contains("windowsUpdateAttempts"))state["windowsUpdateAttempts"]=Json::array();
-            auto& attempts=state["windowsUpdateAttempts"];const auto maximum=action=="update"?3:state.at("windowsUpdatePolicy").at("maxAttempts").get<int>();
-            if(attempts.size()>=static_cast<size_t>(maximum))throw std::runtime_error("Windows Update attempt limit reached. Upload a known driver or review the saved diagnostics");
-            emit("Checking Windows Update for drivers for unresolved devices only…");attempts.push_back({{"status","running"},{"startedUtc",utc_now()},{"unresolvedDevices",state.at("drivers").at("problems")}});stage("updating-drivers");
-            auto index=attempts.size();auto timeout=state.at("windowsUpdatePolicy").at("timeoutSeconds").get<DWORD>();
-            auto code=run_logged({installed.exe.wstring(),L"update-drivers"},root/(L"windows-update-"+std::to_wstring(index)+L".log"),"",(timeout+60)*1000);
-            auto evidence=root/(L"windows-update-"+std::to_wstring(index)+L".json");Json result={{"status","failed"},{"error","Driver worker did not record a result"}};
-            if(std::filesystem::exists(evidence)){verify_protected(evidence);if(std::filesystem::file_size(evidence)>256*1024)throw std::runtime_error("Driver update evidence exceeds bound");result=read_json(evidence);}
-            if(code||result.value("status",std::string())=="running"){result["status"]=code==ERROR_TIMEOUT?"timed-out":"failed";result["installationMayBeInProgress"]=true;}
-            attempts.back()["result"]=result;attempts.back()["status"]=result.value("status",std::string("failed"));attempts.back()["workerExitCode"]=code;attempts.back()["finishedUtc"]=utc_now();
-            if(result.value("installationMayBeInProgress",false))state["driverInstallationMayBeInProgress"]=true;
-            if(result.at("status")=="succeeded")changed=true;
-            else state["error"]=result.value("error",std::string("No applicable driver was found for the remaining devices"));save();
-        }
         run({system_directory()+L"\\pnputil.exe",L"/scan-devices"},"console-final-device-scan");Sleep(3000);state["drivers"]=device_status();
         state["driverRebootRequired"]=changed||state.value("driverInstallationMayBeInProgress",false);
         if(state.at("driverRebootRequired")==true){state["checkpointBootId"]=boot;stage("driver-reboot-pending");emit("Driver changes saved. Restarting automatically; the main menu will reopen afterward.");restart(root/(L"driver-restart-"+std::to_wstring(GetTickCount64())+L".log"));}
