@@ -251,6 +251,7 @@ def snapshot(db, uid):
             'has_completion_report':bool(raw),'events':events,'total_events':total_events,'controls':controls,
             'driver_problems':problems,'technician_finish':native.get('technicianFinish'),
             'skip_firmware_updates':native.get('skipFirmwareUpdates') if isinstance(native.get('skipFirmwareUpdates'),bool) else None,
+            'boot_storage_drivers':[{key:str(item.get(field,''))[:512] for key,field in [('inf','inf'),('service','service'),('version','driverVersion'),('provider','provider'),('windows_status','status'),('recovery_status','recoveryStatus')]} for item in (native.get('offlineDrivers') if isinstance(native.get('offlineDrivers'),list) else []) if isinstance(item,dict) and item.get('source')=='winpe-active-dell-storage'],
             'firmware_updates_skipped':[{'inf':str(item.get('inf',''))[:32700],'phase':phase,'reason':str(item.get('reason',''))[:200],**({'detail':str(item['inspectionError'])[:2048]} if item.get('inspectionError') else {})} for phase,key in [('Offline','offlineDrivers'),('Windows','driverActions')] for item in (native.get(key) if isinstance(native.get(key),list) else []) if isinstance(item,dict) and item.get('status')=='skipped-firmware-policy'],
             'transfer':{'received_bytes':c.get('received',0),'total_bytes':c.get('total',0)},
             'milestones':[{'stage':key,'label':label,'recorded':key in observed} for key,label in MILESTONES]}
@@ -368,6 +369,8 @@ def render_pdf(data, logo=None, settings=None):
     if o.show_routine and (data.get('skip_firmware_updates') is not None or data.get('firmware_updates_skipped')):
         skipped=data.get('firmware_updates_skipped',[])
         process.extend([section('Firmware update policy'),p(('Final setting: skip firmware updates' if data.get('skip_firmware_updates') else 'Final setting: firmware updates allowed')+'; '+str(len(skipped))+' package(s) skipped.'),*[p(item['phase']+': '+item['inf']+' / '+item['reason']+(' / '+item['detail'] if item.get('detail') else ''),small) for item in skipped]])
+    if o.show_routine and data.get('boot_storage_drivers'):
+        process.extend([section('Dell boot storage'),*[grid([('Driver / version',item['inf']+' / '+item['version']),('Controller service',item['service']),('Windows / recovery',item['windows_status']+' / '+item['recovery_status'])]) for item in data['boot_storage_drivers']]])
     if o.show_driver_problems and data['driver_problems']:
         process.extend([section('Remaining device problems'),*[p(item['description']+' / '+item['instance_id']+' / problem '+str(item['problem_code'])) for item in data['driver_problems']]])
     erase=groups['erasure']

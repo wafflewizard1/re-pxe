@@ -49,6 +49,27 @@ int main(int argc,char** argv){
         std::cout<<checks<<" real INF classifications passed\n";return 0;
     }
     {
+        Json driver={{"class","SCSIAdapter"},{"instanceId","PCI\\VEN_8086&DEV_467F&SUBSYS_0B291028\\3&123"},
+                     {"service","iaStorVD"},{"inf","oem7.inf"},{"started",true},{"startType",0},
+                     {"provider","Intel Corporation"},{"driverVersion","19.5.1.1040"}};
+        auto selected=[&](const Json& value){return dell_boot_storage_plan("Dell Inc.",Json::array({value}));};
+        auto plan=selected(driver);check(plan.size()==1&&plan[0]["required"]==true,"Preserve an active Dell Intel VMD boot driver");
+        check(plan[0]["source"]=="winpe-active-dell-storage","Record the running WinPE controller as the source");
+        check(dell_boot_storage_plan("LENOVO",Json::array({driver})).empty(),"Dell rollout does not select drivers on other vendors");
+        check(dell_boot_storage_plan("Dell Inc.",Json::array()).empty(),"AHCI and native NVMe need no OEM driver carryover");
+        for(const std::string service:{"iaStorAC","iaStorVD","iaStorVD21","iaStorAVC","iaStorV"}){auto d=driver;d["service"]=service;check(selected(d).size()==1,"Recognize Intel boot service: "+service);}
+        auto d=driver;d["started"]=false;check(selected(d).empty(),"Do not carry drivers from stopped controllers");
+        d=driver;d["service"]="stornvme";check(selected(d).empty(),"Do not carry an unrelated storage driver");
+        d=driver;d["class"]="Firmware";check(selected(d).empty(),"Firmware devices are not boot storage controllers");
+        d=driver;d["inf"]="iastorv.inf";check(selected(d).empty(),"Do not export inbox driver packages");
+        check(dell_boot_storage_plan("DELL INC.",Json::array({driver,driver})).size()==1,"Export each shared OEM package once");
+        for(const std::string inf:{"","../oem7.inf","C:\\Windows\\INF\\oem7.inf","oem7.inf:other","oemfoo.inf"}){d=driver;d["inf"]=inf;rejects([&]{selected(d);},"Reject unsafe or missing controller INF");}
+        d=driver;d["instanceId"]="PCI\\VEN_1022&DEV_1234";rejects([&]{selected(d);},"Reject non-Intel controller identities");
+        d=driver;d["startType"]=3;rejects([&]{selected(d);},"Do not mark a demand-start driver ready for first boot");
+        d=driver;d["provider"]="";rejects([&]{selected(d);},"Require complete driver identity");
+        rejects([&]{dell_boot_storage_plan("Dell Inc.",Json(std::vector<Json>(257,driver)));},"Bound controller inspection");
+    }
+    {
         check(skip_firmware_updates(Json::object()),"Firmware updates are skipped by default");
         check(!skip_firmware_updates({{"skipFirmwareUpdates",false}}),"Technician can allow firmware updates");
         rejects([]{skip_firmware_updates({{"skipFirmwareUpdates","false"}});},"Firmware policy requires a boolean");
@@ -262,7 +283,7 @@ try{
     bad_policy=automatic;bad_policy["managedSelection"]=false;rejects([&]{validate_pxe_automation(bad_policy,candidates);},"Require server-managed image selection");
     bad_policy=automatic;bad_policy["startDelaySeconds"]=0;validate_pxe_automation(bad_policy,candidates);check(true,"Permit an explicitly configured immediate start");
     auto plan=deployment_plan(base,hardware,wim,hash,paths);
-    check(plan["toolVersion"]=="0.14.5","Report current planner version");
+    check(plan["toolVersion"]=="0.14.6","Report current planner version");
     check(plan["readOnly"]==true && plan["diskWritesPerformed"]==false,"Planning must not perform writes");
     check(plan["target"]["number"]==1 && plan["preserveOtherDisks"]==true,"Resolve exactly the requested target");
     check(plan["executionAvailable"]==false,"Execution requires an explicit target policy");

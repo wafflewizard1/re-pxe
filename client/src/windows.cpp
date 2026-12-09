@@ -1,6 +1,7 @@
 #include <repxe/windows.hpp>
 #include <repxe/json_file.hpp>
 #include <repxe/windows_trust.hpp>
+#include <repxe/boot_storage.hpp>
 #include <repxe/operation_lock.hpp>
 #include <repxe/state_file.hpp>
 #include <repxe/completion_startup.hpp>
@@ -210,7 +211,7 @@ Json inventory(){
             {"size_bytes",disk.at("sizeBytes")},{"removable",disk.at("removable")},
             {"bus_type",bus==17?"NVMe":bus==11?"SATA":bus==7?"USB":bus==1?"SCSI":bus==8?"RAID":"Other"}});
     }
-    return {{"specs",specs},{"manufacturer",bios(L"SystemManufacturer")},{"model",bios(L"SystemProductName")},{"schemaVersion",1},{"toolVersion","0.14.5"},{"readOnly",true},{"environment",{{"winpe",winpe()},{"administrator",admin()},
+    return {{"specs",specs},{"manufacturer",bios(L"SystemManufacturer")},{"model",bios(L"SystemProductName")},{"schemaVersion",1},{"toolVersion","0.14.6"},{"readOnly",true},{"environment",{{"winpe",winpe()},{"administrator",admin()},
         {"firmware",firmware==FirmwareTypeUefi?"uefi":firmware==FirmwareTypeBios?"bios":"unknown"},
         {"architecture",system.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_AMD64?"amd64":"unsupported"},
         {"executable",utf8(executable())}}},{"disks",disks},{"volumes",volumes},{"warnings",warnings}};
@@ -471,6 +472,49 @@ std::string firmware_skip_message(const Json& result){
         return "Skipped incomplete or uninspectable driver: "+result.at("inf").get<std::string>()+". "+result.value("inspectionError","")+". Supply a complete driver package; other drivers will continue.";
     return "Skipped firmware update by policy: "+result.at("inf").get<std::string>();
 }
+struct BootStorageExport {
+    Json evidence;
+    std::filesystem::path inf;
+    std::vector<std::unique_ptr<Handle>> locks;
+};
+std::vector<std::unique_ptr<BootStorageExport>> export_boot_storage(const Json& plan,const std::filesystem::path& root,
+        const std::function<void(const std::string&,const std::vector<std::wstring>&)>& run){
+    std::vector<std::unique_ptr<BootStorageExport>> result;if(plan.empty())return result;
+    if(!std::filesystem::create_directory(root))throw std::runtime_error("Boot-storage export directory already exists");
+    restrict_state_path(root);
+    for(const auto& controller:plan){
+        const auto published=controller.at("inf").get<std::string>();
+        auto original=std::filesystem::path(system_directory()).parent_path()/L"INF"/wide(published);no_reparse(original);
+        Handle original_lock(CreateFileW(original.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+        if(!original_lock||!trusted_microsoft_windows_file(original))throw std::runtime_error("Active Dell storage INF has no trusted Microsoft catalog: "+published);
+        const auto expected=sha256(original);auto directory=root/wide(published);
+        if(!std::filesystem::create_directory(directory))throw std::runtime_error("Boot-storage package directory already exists");
+        restrict_state_path(directory);
+        run("export-storage-"+published,{system_directory()+L"\\pnputil.exe",L"/export-driver",wide(published),directory.wstring()});
+        auto package=std::make_unique<BootStorageExport>();package->evidence=controller;Json files=Json::array();unsigned long long bytes=0;
+        for(const auto& entry:std::filesystem::recursive_directory_iterator(directory)){
+            no_reparse(entry.path());if(entry.is_directory())continue;
+            if(!entry.is_regular_file()||files.size()>=512)throw std::runtime_error("Exported Dell storage package exceeds its file bound");
+            const auto size=entry.file_size();if(size>256*MiB||bytes>256*MiB-size)throw std::runtime_error("Exported Dell storage package exceeds its size bound");bytes+=size;
+            auto locked=std::make_unique<Handle>(CreateFileW(entry.path().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+            if(!*locked)fail("Lock exported Dell storage driver");
+            const auto hash=sha256(entry.path());
+            if(!_wcsicmp(entry.path().extension().c_str(),L".inf")&&hash==expected){
+                if(!package->inf.empty())throw std::runtime_error("Exported Dell storage INF is ambiguous");
+                package->inf=entry.path();
+            }
+            if(!_wcsicmp(entry.path().extension().c_str(),L".sys")&&!trusted_microsoft_windows_file(entry.path()))throw std::runtime_error("Exported Dell storage driver has no trusted Microsoft signature");
+            files.push_back({{"path",utf8(std::filesystem::relative(entry.path(),directory).generic_wstring())},{"size",size},{"sha256",hash}});
+            package->locks.push_back(std::move(locked));
+        }
+        if(package->inf.empty())throw std::runtime_error("Driver export did not retain the active Dell storage INF");
+        auto skipped=firmware_skip_for(Json::object(),package->inf,published);
+        if(!skipped.is_null())throw std::runtime_error("Active Dell boot-storage package cannot pass firmware inspection: "+skipped.dump());
+        package->evidence["publishedInf"]=published;package->evidence["inf"]=utf8(package->inf.filename().wstring());
+        package->evidence["sha256"]=expected;package->evidence["files"]=files;result.push_back(std::move(package));
+    }
+    return result;
+}
 std::string read_tool_text(const std::filesystem::path& p){std::ifstream stream(p,std::ios::binary);std::string s((std::istreambuf_iterator<char>(stream)),{});if(s.size()>16*1024*1024)throw std::runtime_error("Tool output exceeded bound");s.erase(std::remove(s.begin(),s.end(),'\0'),s.end());return s;}
 std::string loader_guid(const std::string& text){
     std::regex pattern(R"(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})");
@@ -537,10 +581,13 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
     }else if(!config.value("verifyImage",true))throw std::runtime_error("Skipping image verification requires an approved PXE routine selection");
     else validate_blank_deployment(config,status,scratch,free_bytes(wide(config.at("scratchDirectory"))),plan["image"]["totalBytes"].get<unsigned long long>());
     auto parts=gpt_layout(target.at("sizeBytes").get<unsigned long long>(),config.value("recoveryMiB",1536),sector_size(preflight_disk.value));
+    const auto hardware=inventory();
+    const auto storage_plan=dell_boot_storage_plan(hardware.at("manufacturer").get<std::string>(),boot_storage_controllers());
+    plan["bootStorageDrivers"]=storage_plan;
     plan["blankTargetVerified"]=blank_only;plan["targetWillBeFormatted"]=target_policy=="format-selected-disk";plan["layoutBytes"]=parts;if(!execute)return plan;
     Handle mutex(CreateMutexW(nullptr,TRUE,L"Global\\repxeDeployment"));if(!mutex)fail("Create deployment lock");if(GetLastError()==ERROR_ALREADY_EXISTS)throw std::runtime_error("Another deployment owns the deployment lock");
     auto id=sha256(config_path).substr(0,16);auto jobs=std::filesystem::path(wide(config.at("jobDirectory")));auto job=jobs/(L"deploy-"+wide(id)+L".json");if(std::filesystem::exists(job))throw std::runtime_error("Deployment job already exists; automatic destructive retries are refused");
-    Json state={{"schemaVersion",1},{"toolVersion","0.14.5"},{"id",id},{"stage","preflight"},{"startedUtc",utc_now()},{"plan",plan},{"history",Json::array()},{"diskWritesPerformed",false}};
+    Json state={{"schemaVersion",1},{"toolVersion","0.14.6"},{"id",id},{"stage","preflight"},{"startedUtc",utc_now()},{"plan",plan},{"history",Json::array()},{"diskWritesPerformed",false}};
     auto stage=[&](const char* name){state["stage"]=name;state.erase("progressPercent");if(std::string(name)=="applying-image")state["progressPercent"]=0;state["history"].push_back({{"stage",name},{"utc",utc_now()}});write_json(job,state);std::cerr<<"Deployment stage: "<<name<<"\n";if(progress)progress(state);};
     auto tool=[&](const char* name,std::vector<std::wstring> args,const std::string& input=""){auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");std::function<void(int)> observe;
         if(std::string(name)=="apply")observe=[&](int percent){state["progressPercent"]=percent;state["imageApplyPercent"]=percent;write_json(job,state);if(progress)progress(state);};
@@ -549,6 +596,8 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
         state["tools"].push_back({{"name",name},{"exitCode",code},{"log",utf8(log.wstring())}});write_json(job,state);if(code)throw std::runtime_error(std::string(name)+" failed with exit code "+std::to_string(code));return log;};
     Mounts mounts;stage("preflight");
     try{
+        // Validate and export the active OEM controller packages before formatting.
+        auto storage=export_boot_storage(storage_plan,jobs/(L"boot-storage-"+wide(id)),[&](const std::string& name,const std::vector<std::wstring>& args){tool(name.c_str(),args);});
         // Request write access only after every read-only guard and job collision check.
         Handle disk(CreateFileW(wide(target.at("devicePath")).c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));if(!disk)fail("Open validated target for preparation");
         check_bound_disk(disk.value,target);const auto msr=guid(L"{e3c9e316-0b5c-4db8-817d-f92df00215ae}");CREATE_DISK initialize{};initialize.PartitionStyle=PARTITION_STYLE_GPT;initialize.Gpt.DiskId=new_guid();initialize.Gpt.MaxPartitionCount=128;
@@ -642,6 +691,18 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
             if(code&&code!=3010&&item.at("required").get<bool>())throw std::runtime_error("Required boot driver failed: "+inf+" ("+std::to_string(code)+")");
             if(code&&code!=3010)std::cerr<<"Driver deferred to the Windows repair pass: "<<inf<<"\n";
         }
+        auto add_storage=[&](const std::filesystem::path& image,const BootStorageExport& package,const std::string& phase){
+            verify_roots();const auto name="boot-storage-"+phase+"-"+package.evidence.at("publishedInf").get<std::string>();
+            auto log=jobs/(L"deploy-"+wide(id)+L"-"+wide(name)+L".log");
+            const auto code=run_logged({system_directory()+L"\\dism.exe",L"/Image:"+image.wstring(),L"/Add-Driver",L"/Driver:"+package.inf.wstring(),L"/ScratchDir:"+wide(config.at("scratchDirectory")),L"/LogPath:"+log.wstring()},log,"",900000);
+            state["tools"].push_back({{"name",name},{"exitCode",code},{"log",utf8(log.wstring())}});write_json(job,state);
+            if(code!=0&&code!=3010)throw std::runtime_error("Required Dell storage driver failed in "+phase+": "+std::to_string(code));
+        };
+        for(const auto& package:storage){
+            stage("installing-offline-drivers");add_storage(roots[2],*package,"windows");
+            auto evidence=package->evidence;evidence["phase"]="boot-storage";evidence["status"]="prepared";evidence["recoveryStatus"]="pending";
+            state["offlineDrivers"].push_back(evidence);write_json(job,state);
+        }
         if(metadata){
             // PXE initialized WinPE and the firmware clock to UTC. A reference
             // image's local time zone would reinterpret that RTC at first boot,
@@ -651,7 +712,20 @@ Json deploy_internal(Json config,const std::filesystem::path& config_path,bool e
         verify_roots();std::vector<std::wstring> boot={system_directory()+L"\\bcdboot.exe",windows.wstring(),L"/s",roots[0].substr(0,2),L"/f",L"UEFI",L"/v"};if(config.value("bootEx",false))boot.push_back(L"/bootex");tool("bcdboot",boot);if(!file_exists(std::filesystem::path(roots[0])/L"EFI\\Microsoft\\Boot\\BCD"))throw std::runtime_error("Boot files were not created");stage("boot-configured");
         auto winre=windows/L"System32\\Recovery\\Winre.wim";if(!file_exists(winre))throw std::runtime_error("Windows recovery image is missing; deployment cannot be marked ready");
         if(std::filesystem::file_size(winre)+256*MiB>free_bytes(roots[3]))throw std::runtime_error("Recovery partition lacks image and servicing space");
-        auto re=std::filesystem::path(roots[3])/L"Recovery\\WindowsRE";std::filesystem::create_directories(re);std::filesystem::copy_file(winre,re/L"Winre.wim");state["recovery"]={{"sha256",sha256(re/L"Winre.wim")},{"path",utf8(re.wstring())},{"status","copied"}};
+        auto re=std::filesystem::path(roots[3])/L"Recovery\\WindowsRE";std::filesystem::create_directories(re);std::filesystem::copy_file(winre,re/L"Winre.wim");
+        if(!storage.empty()){
+            auto mount=std::filesystem::path(wide(config.at("scratchDirectory")))/L"boot-storage-winre";std::filesystem::create_directory(mount);restrict_state_path(mount);
+            verify_roots();tool("mount-storage-recovery",{system_directory()+L"\\dism.exe",L"/Mount-Image",L"/ImageFile:"+(re/L"Winre.wim").wstring(),L"/Index:1",L"/MountDir:"+mount.wstring(),L"/ScratchDir:"+wide(config.at("scratchDirectory"))});
+            try{
+                for(const auto& package:storage)add_storage(mount,*package,"recovery");
+                verify_roots();tool("commit-storage-recovery",{system_directory()+L"\\dism.exe",L"/Unmount-Image",L"/MountDir:"+mount.wstring(),L"/Commit",L"/ScratchDir:"+wide(config.at("scratchDirectory"))});
+            }catch(...){
+                try{tool("discard-storage-recovery",{system_directory()+L"\\dism.exe",L"/Unmount-Image",L"/MountDir:"+mount.wstring(),L"/Discard"});}catch(...){}
+                throw;
+            }
+            for(auto& evidence:state["offlineDrivers"])if(evidence.value("source","")=="winpe-active-dell-storage")evidence["recoveryStatus"]="prepared";
+        }
+        state["recovery"]={{"sha256",sha256(re/L"Winre.wim")},{"path",utf8(re.wstring())},{"status","copied"}};
         verify_roots();tool("register-recovery",{(windows/L"System32\\reagentc.exe").wstring(),L"/setreimage",L"/path",re.wstring(),L"/target",windows.wstring()});
         auto bcd=std::filesystem::path(roots[0])/L"EFI\\Microsoft\\Boot\\BCD";auto bcd_log=tool("bcd-info",{system_directory()+L"\\bcdedit.exe",L"/store",bcd.wstring(),L"/enum",L"all",L"/v"});state["recovery"]["windowsLoaderGuid"]=loader_guid(read_tool_text(bcd_log));state["recovery"]["status"]="registered-offline";
         // Online specialize/completion enables and validates WinRE; this stage registers its location.
@@ -816,7 +890,7 @@ void stage_completion(const std::filesystem::path& volume,const Json& target,con
     std::filesystem::create_directories(root);protect_path(root);
     for(size_t i=0;i<previous_answers.size();++i){auto backup=root/(L"reference-unattend-"+std::to_wstring(i)+L".xml");std::filesystem::copy_file(previous_answers[i],backup);protect_path(backup);std::filesystem::remove(previous_answers[i]);}
     auto exe=root/L"re-pxe.exe";std::filesystem::copy_file(executable(),exe);protect_path(exe);
-    Json state={{"schemaVersion",1},{"toolVersion","0.14.5"},{"id",id},{"stage","awaiting-windows"},{"target",target},{"diskGuid",guid_text(disk_id)},{"windowsPartitionGuid",guid_text(partition_id)},
+    Json state={{"schemaVersion",1},{"toolVersion","0.14.6"},{"id",id},{"stage","awaiting-windows"},{"target",target},{"diskGuid",guid_text(disk_id)},{"windowsPartitionGuid",guid_text(partition_id)},
         {"clientSha256",sha256(exe)},{"kernelSha256",sha256(volume/L"Windows\\System32\\ntoskrnl.exe")},{"imageSha256",config.at("sha256")},{"imageIndex",config.value("imageIndex",1)},
         {"history",Json::array()},{"bootObservations",Json::array()},{"driverActions",Json::array()},{"deliveryStatus","local-only"},{"generalizationPerformed",false}};
     if(config.value("driverConsole",false)){state["driverConsole"]=true;state["driverAutomaticAttempted"]=false;state["windowsUpdateRegistry"]=pause_update_policy(volume/L"Windows");}
@@ -1288,7 +1362,7 @@ void driver_remote_controls(){
         busy=!operation||!worker||state.value("driverInstallationMayBeInProgress",false);
     }
     const auto connection=driver_connection(context);
-    Json request={{"client_version","0.14.5"},{"busy",busy}};
+    Json request={{"client_version","0.14.6"},{"busy",busy}};
     auto response=pxe_api(connection.origin,connection.token,connection.path+"/windows/poll",&request);
     if(!response.contains("command")||response.at("command").is_null())return;
     auto command=response.at("command");validate_windows_command(command,connection.path);
@@ -1329,7 +1403,7 @@ void driver_remote_controls(){
                         // pulse advertises activity without claiming another file.
                         try{
                             completion_pulse(context.root,"completing");
-                            Json pulse={{"client_version","0.14.5"},{"busy",true},{"accept_commands",false}};
+                            Json pulse={{"client_version","0.14.6"},{"busy",true},{"accept_commands",false}};
                             pxe_api(connection.origin,connection.token,connection.path+"/windows/poll",&pulse);
                         }catch(...){}
                     });

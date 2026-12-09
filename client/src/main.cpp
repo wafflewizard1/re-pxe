@@ -1,5 +1,6 @@
 #include <repxe/windows.hpp>
 #include <repxe/technician.hpp>
+#include <repxe/boot_storage.hpp>
 #include <windows.h>
 #include <algorithm>
 #include <iostream>
@@ -7,7 +8,7 @@
 #include <stdexcept>
 
 namespace {
-const char* help=R"(re-pxe native AMD64 client 0.14.5
+const char* help=R"(re-pxe native AMD64 client 0.14.6
 
   repxe pxe --boot PATH
   repxe ui [--config PATH] [--audit-log PATH]
@@ -18,6 +19,7 @@ const char* help=R"(re-pxe native AMD64 client 0.14.5
   repxe deliver-report [--offline-windows PATH]
   repxe complete
   repxe inventory
+  repxe boot-storage-status
   repxe inspect-image --image PATH [--index 1]
   repxe hash --file PATH
   repxe locate --path PATH
@@ -26,7 +28,7 @@ const char* help=R"(re-pxe native AMD64 client 0.14.5
   repxe deploy --config PATH [--execute]
 
 Results are JSON on stdout. Diagnostics/tool progress are separate from plans.
-inventory, inspect-image, hash, locate and plan never write disks or state files.
+inventory, boot-storage-status, inspect-image, hash, locate and plan never write disks or state files.
 Capture requires WinPE, an offline Windows volume and a preparation declaration.
 Deployment requires an explicit disk policy. format-selected-disk erases the selected disk; blank-raw refuses existing partitions or data.
 )";
@@ -35,13 +37,13 @@ int wmain(int argc,wchar_t** argv){
     using namespace repxe;
     try{
         if(argc<2 || std::wstring(argv[1])==L"--help" || std::wstring(argv[1])==L"help"){std::cout<<help;return 0;}
-        if(std::wstring(argv[1])==L"version"){std::cout<<"0.14.5\n";return 0;}
+        if(std::wstring(argv[1])==L"version"){std::cout<<"0.14.6\n";return 0;}
         std::map<std::wstring,std::wstring> options;
         for(int i=2;i<argc;++i){std::wstring key=argv[i];if(key==L"--execute"){if(options.contains(key))throw std::runtime_error("Duplicate option");options[key]=L"true";continue;}
             if(key.rfind(L"--",0)!=0 || i+1>=argc)throw std::runtime_error("Options require --name value");
             if(options.contains(key))throw std::runtime_error("Duplicate option");options[key]=argv[++i];}
         const auto command=std::wstring(argv[1]);
-        std::map<std::wstring,std::vector<std::wstring>> accepted={{L"pxe",{L"--boot"}},{L"ui",{L"--config",L"--audit-log"}},{L"connect-share",{L"--path",L"--user"}},{L"server-images",{L"--server"}},{L"server-deploy",{L"--config",L"--server",L"--image-id",L"--execute"}},{L"sync-job",{L"--queue"}},{L"deliver-report",{L"--offline-windows"}},{L"complete",{}},{L"completion-status",{}},{L"driver-console",{}},{L"driver-action",{L"--name",L"--file"}},{L"inventory",{}},{L"inspect-image",{L"--image",L"--index"}},
+        std::map<std::wstring,std::vector<std::wstring>> accepted={{L"pxe",{L"--boot"}},{L"ui",{L"--config",L"--audit-log"}},{L"connect-share",{L"--path",L"--user"}},{L"server-images",{L"--server"}},{L"server-deploy",{L"--config",L"--server",L"--image-id",L"--execute"}},{L"sync-job",{L"--queue"}},{L"deliver-report",{L"--offline-windows"}},{L"complete",{}},{L"completion-status",{}},{L"driver-console",{}},{L"driver-action",{L"--name",L"--file"}},{L"inventory",{}},{L"boot-storage-status",{}},{L"inspect-image",{L"--image",L"--index"}},
             {L"hash",{L"--file"}},{L"locate",{L"--path"}},{L"plan",{L"--config"}},{L"capture",{L"--config",L"--execute"}},{L"deploy",{L"--config",L"--execute"}}};
         if(!accepted.contains(command))throw std::runtime_error("Unknown command");
         for(const auto& [key,value]:options)if(std::find(accepted[command].begin(),accepted[command].end(),key)==accepted[command].end())throw std::runtime_error("Unknown option: "+utf8(key));
@@ -61,6 +63,10 @@ int wmain(int argc,wchar_t** argv){
         }
         if(command==L"deliver-report")result=deliver_report(options.contains(L"--offline-windows")?required(L"--offline-windows"):std::filesystem::path{});
         if(command==L"completion-status")result=completion_status();
+        if(command==L"boot-storage-status"){
+            auto facts=inventory();auto controllers=boot_storage_controllers();
+            result={{"manufacturer",facts.at("manufacturer")},{"controllers",controllers},{"requiredBootDrivers",dell_boot_storage_plan(facts.at("manufacturer").get<std::string>(),controllers)},{"readOnly",true}};
+        }
         if(command==L"driver-console")return driver_console();
         if(command==L"driver-action")result=driver_session_action(utf8(required(L"--name").wstring()),options.contains(L"--file")?required(L"--file"):std::filesystem::path{});
         if(command==L"complete"){if(completion_uses_console())return driver_console();result=complete_windows();}

@@ -1,5 +1,27 @@
 # Windows client and WinPE
 
+Windows client/WinPE 0.14.6 adds Dell Intel RST/VMD **RAID On** boot support.
+The WinPE image needs the matching signed controller INF to discover the disk.
+`tools/curate_dell_raid.py` extracts a pinned Dell storage pack for that purpose;
+pass its `Drivers` directory to `Build-WinPE.ps1 -DriverDirectory`, or service a
+copy of the PXE WIM with DISM. Keep the original signed package files together.
+
+Before formatting, the client identifies active Intel RST/VMD OEM controllers
+on Dell hardware and exports their current packages from the WinPE driver store.
+It checks the Microsoft-trusted INF and SYS signatures, retains the active INF
+hash, locks the exported files and applies firmware inspection. It adds those
+required packages to the installed Windows image and its WinRE image before
+first boot. Failed export, validation or required servicing stops the install;
+an export failure occurs before disk preparation. No BIOS mode or array setup
+is changed. AHCI/native NVMe systems do not need this carryover.
+
+The first rollout covers Dell client Intel RST/VMD, including the Latitude 5430
+generation; AMD RAID, PERC and VROC controllers are outside this pack. Physical
+Dell validation is required. `re-pxe.exe boot-storage-status` is a read-only
+controller/driver diagnostic. Reports record driver identity and Windows/WinRE
+servicing separately from the regular model driver library. The curated pack
+must not be declared model-tested merely because it passed servicing checks.
+
 Windows client/WinPE 0.14.4 adds **Skip firmware updates**, enabled by default.
 The Windows install step in a routine pins this option; republish the routine to
 save an explicit override. The installed Windows driver console also has a

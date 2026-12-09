@@ -7,6 +7,7 @@
 
 namespace repxe {
 using Json = nlohmann::json;
+Json dell_boot_storage_plan(const std::string& manufacturer,const Json& controllers);
 void validate_finish_options(const Json& options);
 std::string finish_answer_xml(const std::string& original, const Json& options);
 std::string cleanup_script();
