@@ -1,6 +1,6 @@
 # Windows client and WinPE
 
-Windows client/WinPE 0.14.6 adds Dell Intel RST/VMD **RAID On** boot support.
+Windows client/WinPE 0.14.7 adds Dell Intel RST/VMD **RAID On** boot support.
 The WinPE image needs the matching signed controller INF to discover the disk.
 `tools/curate_dell_raid.py` extracts a pinned Dell storage pack for that purpose;
 pass its `Drivers` directory to `Build-WinPE.ps1 -DriverDirectory`, or service a
